@@ -1,0 +1,109 @@
+// ATLAS — ícones, toast, modal e campos de formulário (marcação do protótipo).
+import { esc } from './util.js';
+
+export const $ = id => document.getElementById(id);
+
+const icons = {chat:'<path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/>',locate:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/><circle cx="12" cy="12" r="7"/>',compass:'<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/>',home:'<path d="m3 10 9-7 9 7v10H3zM9 20v-7h6v7"/>',calendar:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18"/>',map:'<path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15M15 6v15"/>',wallet:'<rect x="3" y="5" width="18" height="15" rx="3"/><path d="M16 11h5v5h-5a2.5 2.5 0 0 1 0-5Z"/>',book:'<path d="M4 4h13a3 3 0 0 1 3 3v14H7a3 3 0 0 1-3-3V4Zm0 14a3 3 0 0 1 3-3h13M8 8h8"/>',pin:'<path d="M20 10c0 6-8 11-8 11S4 16 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',arrow:'<path d="M5 12h14m-6-6 6 6-6 6"/>',plus:'<path d="M12 5v14M5 12h14"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',users:'<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 5a3 3 0 0 1 0 6m1 3a5 5 0 0 1 4 5"/>',landmark:'<path d="m3 8 9-5 9 5H3Zm2 3v7m5-7v7m4-7v7m5-7v7M3 21h18"/>',tree:'<path d="m12 3 7 9h-4l5 6H4l5-6H5l7-9Zm0 15v3"/>',music:'<path d="M9 18V5l12-2v13M9 18a3 3 0 1 1-3-3h3m12 1a3 3 0 1 1-3-3h3"/>',food:'<path d="M5 3v8m4-8v8M3 7h8m-4 4v10m13-18v18m0-18c-5 3-5 8 0 8"/>',bus:'<rect x="4" y="3" width="16" height="16" rx="3"/><path d="M4 11h16M7 19v2m10-2v2M7 15h1m8 0h1"/>',bed:'<path d="M3 5v16m18-8v8M3 17h18M3 9h6a3 3 0 0 1 3 3v5m0-5h6a3 3 0 0 1 3 3v2"/>',check:'<path d="m5 12 4 4L19 6"/>',edit:'<path d="m4 16 12-12 4 4L8 20H4zM13 7l4 4"/>',trash:'<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>',camera:'<path d="M3 7h5l2-3h4l2 3h5v13H3z"/><circle cx="12" cy="13" r="4"/>',x:'<path d="m6 6 12 12M18 6 6 18"/>',route:'<circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 5h9a4 4 0 0 1 0 8H8a3 3 0 0 0 0 6h9"/>',up:'<path d="m6 15 6-6 6 6"/>',down:'<path d="m6 9 6 6 6-6"/>'};
+
+export const ico = n => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${icons[n] || icons.pin}</svg>`;
+
+/** Atributos data-* escapados. */
+export const data = (o = {}) => Object.entries(o).map(([k, v]) => `data-${k}="${esc(v)}"`).join(' ');
+/** Botão com ação delegada. `label` é HTML confiável (ícones); textos do usuário devem vir escapados. */
+export const btn = (label, act, cls = '', d = {}) => `<button type="button" class="btn ${cls}" data-act="${act}" ${data(d)}>${label}</button>`;
+
+// ---------- Toast (com "Desfazer" opcional) ----------
+let toastTimer = 0, pendingExpire = null;
+function hideToast(expired) {
+  $('toast').style.display = 'none';
+  const fn = pendingExpire;
+  pendingExpire = null;
+  if (expired && fn) fn();
+}
+export function toast(msg, { undo = null, action = null, onExpire = null, error = false } = {}) {
+  if (undo) action = { label: 'Desfazer', fn: undo };
+  if (pendingExpire) { const fn = pendingExpire; pendingExpire = null; fn(); }
+  const el = $('toast');
+  el.replaceChildren();
+  const span = document.createElement('span');
+  span.textContent = msg;
+  el.append(span);
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'toastbtn';
+    b.textContent = action.label;
+    b.onclick = () => { pendingExpire = null; hideToast(false); action.fn(); };
+    el.append(b);
+  }
+  pendingExpire = onExpire;
+  el.classList.toggle('error', !!error);
+  el.setAttribute('role', error ? 'alert' : 'status');
+  el.style.display = 'flex';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => hideToast(true), action ? 9000 : error ? 6000 : 3200);
+}
+
+// ---------- Modal ----------
+/**
+ * Abre o modal. `submit(formData, form)` pode ser assíncrona e retornar a mensagem de sucesso.
+ * A mensagem de sucesso só aparece depois que a gravação foi confirmada.
+ */
+export function modal(title, body, submit, { extra = '', after = null, submitLabel = 'Salvar', cancelLabel = 'Cancelar', keepOpen = false, kind = '' } = {}) {
+  const m = $('modal');
+  m.innerHTML = `<div class="modalhead"><h2>${title}</h2><button type="button" class="iconbtn" aria-label="Fechar" data-act="closeModal">${ico('x')}</button></div><form id="modalform" class="formgrid" novalidate data-kind="${esc(kind)}">${body}<div class="modalfoot">${extra}<button type="button" class="btn" data-act="closeModal">${esc(cancelLabel)}</button><button type="submit" class="btn primary">${esc(submitLabel)}</button></div></form>`;
+  const form = $('modalform');
+  let busy = false;
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (busy) return;
+    if (!form.reportValidity()) return;
+    busy = true;
+    const sb = form.querySelector('[type=submit]');
+    sb.disabled = true;
+    try {
+      const msg = await submit(new FormData(form), form);
+      if (!keepOpen) { m.close(); after?.(); }
+      if (msg !== false) toast(msg || 'Alterações salvas.');
+    } catch (err) {
+      toast(err?.message || 'Não foi possível salvar. Nada foi alterado.', { error: true });
+    } finally {
+      busy = false;
+      sb.disabled = false;
+    }
+  };
+  m.showModal();
+  form.querySelector('input:not([type=hidden]):not([type=checkbox]):not([type=radio]),textarea:not([readonly]),select')?.focus();
+}
+
+export const field = (l, n, v = '', type = 'text', more = '') =>
+  `<label>${l}<input type="${type}" name="${n}" value="${esc(v ?? '')}" ${more}></label>`;
+export const area = (l, n, v = '') => `<label>${l}<textarea name="${n}">${esc(v ?? '')}</textarea></label>`;
+export const select = (l, n, options, s) =>
+  `<label>${l}<select name="${n}">${options.map(([v, k]) => `<option value="${esc(v)}" ${String(v) === String(s) ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></label>`;
+export const optional = l => `${l} <span class="hint">(opcional)</span>`;
+export const more = (summary, inner, open = false) => `<details ${open ? 'open' : ''}><summary>${summary}</summary><div class="formgrid">${inner}</div></details>`;
+
+// ---------- Fotos ----------
+/** Redimensiona para no máximo `max` px e comprime em JPEG. */
+export async function compressImage(file, max = 1600, quality = 0.8) {
+  if (!file?.type?.startsWith('image/')) throw new Error('Selecione um arquivo de imagem.');
+  if (file.size > 30 * 1024 * 1024) throw new Error('Imagem muito grande (máximo de 30 MB).');
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch { throw new Error('Formato de imagem não suportado. Use JPEG ou PNG.'); }
+  const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(bmp.width * scale));
+  c.height = Math.max(1, Math.round(bmp.height * scale));
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close?.();
+  const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', quality));
+  if (!blob) throw new Error('Não foi possível processar a imagem.');
+  return blob;
+}
+
+export const blobToDataUrl = blob =>
+  new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(blob); });

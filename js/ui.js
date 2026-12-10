@@ -151,6 +151,14 @@ export function installSheetDrag(m = $('modal')) {
   m.addEventListener('pointercancel', end);
 }
 
+/**
+ * Aviso NÃO bloqueante de conflito de horário (Fase F no Explorar; BUG-003, 0.5.4, no cadastro manual): lista todas as
+ * atividades conflitantes com seus horários. Vazio quando não há conflito. `conflicts` vem de timeConflicts (journey.js).
+ */
+export const conflictAlert = conflicts => (conflicts.length
+  ? `<div class="alert warn">${ico('clock')}<span>Possível conflito de horário com ${conflicts.map(e => `<b>${esc(e.title)}</b> (${esc(e.time)})`).join(', ')}. Nada será alterado automaticamente.</span></div>`
+  : '');
+
 export const field = (l, n, v = '', type = 'text', more = '') =>
   `<label>${l}<input type="${type}" name="${n}" value="${esc(v ?? '')}" ${more}></label>`;
 /** Campo de valor em reais: teclado decimal, formato pt-BR. */

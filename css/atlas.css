@@ -584,3 +584,8 @@ html.splash-off .splash { display: none; }
 .installbtn { width: 100%; min-height: 52px; font-size: 16px; }
 #installsettings .card > p { margin: 0 0 12px; }
 #installsettings .card > p:last-child { margin: 0; }
+
+/* 0.5.4: campo Dia do formulário de atividade legível sem reduzir a fonte. Dia mais largo que Horário; até 370 px,
+   um embaixo do outro ("Sem dia definido" e "Sáb · 20/03" inteiros em 320, 360 e 390 px). */
+.grid.daytime { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); }
+@media (max-width: 370px) { .grid.daytime { grid-template-columns: 1fr; } }

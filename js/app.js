@@ -7,12 +7,12 @@ import { parseMoney, formatCents, centsToInput } from './money.js';
 import { financeUI, defaultFinState, finQuality } from './finance-ui.js';
 import { travelUI } from './travel-ui.js';
 import { archiveUI, defaultArchState } from './archive-ui.js';
-import { travelDay } from './journey.js';
+import { travelDay, timeConflicts } from './journey.js';
 import { exploreUI, defaultDiscState } from './explore-ui.js';
 import { browserDiscovery } from './discovery/index.js';
 import { normLibrary } from './library.js';
 import * as store from './store.js';
-import { $, ico, btn, data, toast, modal, field, moneyField, area, select, optional, more, compressImage, setModalHooks, requestCloseModal, confirmDiscard, installSheetDrag } from './ui.js';
+import { $, ico, btn, data, toast, modal, field, moneyField, area, select, optional, more, compressImage, setModalHooks, requestCloseModal, confirmDiscard, installSheetDrag, conflictAlert } from './ui.js';
 import { maplink, itemLink, itemQuery, routeStops, routeURL, routeChunks, initMap, initHistoryMap, hasCoordsItem } from './maps.js';
 import { INTENTS, buildPrompt, appBase, hashPayload, decodePayload, parseConnect, readPasted, matchTrip, findDuplicate, findRescheduleTarget, applyConnect } from './connect.js';
 import { buildBackup, backupFileName, applyImport, migrateLegacy, buildPreMigrationBackup, buildLegacyBackup } from './backup.js';
@@ -670,11 +670,16 @@ function readItem(f, base, opts = {}) {
   return { item: normItem(o, opts), info };
 }
 
+/** Rótulo compacto do campo Dia do formulário de atividade (0.5.4): "Seg · 15/03". O valor da opção continua a data ISO. */
+const WEEKDAY_SHORT = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+const dayShort = k => { const [y, m, d] = k.split('-'); return `${WEEKDAY_SHORT[new Date(+y, +m - 1, +d).getDay()]} · ${d}/${m}`; };
+
 function eventModal(id = '') {
   const x = trip(), key = currentKey(), old = id ? getList(x, key).find(e => e.id === id) : null, e = old || {};
   const keys = [...dates(x.start, x.end), 'none'];
   const body = field('Nome ou link do Google Maps', 'title', e.title, 'text', 'required maxlength="2000" placeholder="Ex.: Museu Oscar Niemeyer" autocomplete="off"') +
-    `<div class="grid">${select('Dia', 'day', keys.map(k => [k, k === 'none' ? 'Sem dia definido' : `${dayName(k)} · ${fmt(k)}`]), key)}${field(optional('Horário'), 'time', e.time, 'time')}</div>` +
+    `<div class="grid daytime">${select('Dia', 'day', keys.map(k => [k, k === 'none' ? 'Sem dia definido' : dayShort(k)]), key)}${field(optional('Horário'), 'time', e.time, 'time')}</div>` +
+    `<div id="evconflict" aria-live="polite"></div>` +
     more('Mais detalhes', itemFields(e), !!old);
   modal(old ? 'Editar atividade' : 'Adicionar atividade', body, async f => {
     const target = f.get('day');
@@ -694,6 +699,29 @@ function eventModal(id = '') {
     S.day = target; S.view = 'itinerary';
     return info || (old ? 'Atividade atualizada.' : 'Atividade adicionada.');
   }, { extra: old ? `<button type="button" class="btn danger" data-act="deleteEvent" ${data({ id })}>Excluir</button>` : '', after: render });
+  watchConflicts(x, id, old);
+}
+
+/**
+ * BUG-003 (0.5.4): aviso de conflito de horário no formulário manual, igual ao do Explorar (mesma timeConflicts e
+ * mesmo aviso). Recalcula ao mudar dia, horário ou duração; some quando o conflito deixa de existir; na edição a
+ * própria atividade não conta; "Sem dia definido" não tem horário de dia para comparar. Não bloqueia salvar e não
+ * altera nenhuma atividade. Duração: campo `durationMin` se existir no formulário; senão, a já salva na atividade
+ * (timeConflicts usa 60 min quando não há).
+ */
+function watchConflicts(x, id, old) {
+  const form = $('modalform'), box = $('evconflict');
+  if (!form || !box) return;
+  const upd = () => {
+    const day = form.elements.day?.value || 'none';
+    const list = day === 'none' ? [] : (x.days[day] || []).filter(a => a.id !== id);
+    const durEl = form.elements.durationMin;
+    const dur = durEl ? Number(durEl.value) || null : old?.durationMin ?? null;
+    box.innerHTML = conflictAlert(timeConflicts(list, form.elements.time?.value || '', dur));
+  };
+  form.addEventListener('input', upd);
+  form.addEventListener('change', upd);
+  upd();
 }
 
 function placeModal(id = '') {

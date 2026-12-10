@@ -2,7 +2,7 @@
 // Pesquisas só por ação explícita. Nada externo é salvo sem o usuário pedir; nada é inventado.
 // Não é inteligência artificial: a ordenação é um motor local de regras fixas (js/discovery/rank.js).
 import { esc, uid, fmt, fmtFull, fmtRange, dates, dayName, todayISO, isValidDate, normText, insertByTime } from './util.js';
-import { ico, btn, data, modal, field, select, area, optional, more, toast } from './ui.js';
+import { ico, btn, data, modal, field, select, area, optional, more, toast, conflictAlert } from './ui.js';
 import { normItem } from './model.js';
 import { DISC_CATS, makeResult, titleKey, distanceKm } from './discovery/normalize.js';
 import { rank, fmtDistance, SORTS } from './discovery/rank.js';
@@ -374,7 +374,7 @@ export function exploreUI(ctx) {
       }
       const list = form.day.value === 'none' ? t.unscheduled : t.days[form.day.value] || [];
       const c = timeConflicts(list, form.time.value);
-      document.getElementById('rtconflict').innerHTML = c.length ? `<div class="alert warn">${ico('clock')}<span>Possível conflito de horário com ${c.map(e => `<b>${esc(e.title)}</b> (${esc(e.time)})`).join(', ')}. Nada será alterado automaticamente.</span></div>` : '';
+      document.getElementById('rtconflict').innerHTML = conflictAlert(c);
     };
     form.day.dataset.trip = pre;
     form.addEventListener('change', upd);

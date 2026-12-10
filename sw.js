@@ -4,7 +4,7 @@
 // - Requisições de outros domínios (tiles do OpenStreetMap, Google Maps, ChatGPT) não são interceptadas.
 // - A nova versão fica "esperando" até o usuário tocar em "Atualizar" (sem recarregar formulários abertos).
 // - Ao ativar, remove só os caches antigos do ATLAS deste mesmo escopo (não toca em outros apps nem no IndexedDB).
-const VERSION = '0.5.0+6d277d75ad98';
+const VERSION = '0.5.1+7566eeed4d57';
 const SCOPE = new URL(self.registration.scope).pathname;
 const PREFIX = `atlas-static:${SCOPE}:`;
 const CACHE = PREFIX + VERSION;
@@ -52,6 +52,7 @@ const ASSETS = [
   'icons/atlas-maskable-512.png',
   'icons/atlas-apple-180.png',
   'icons/atlas-favicon-32.png',
+  'icons/atlas-splash.png',
 ];
 
 self.addEventListener('install', event => {

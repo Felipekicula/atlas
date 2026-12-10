@@ -11,7 +11,7 @@
 <meta name="atlas-db" content="">
 <!-- Ambiente (obrigatório): "production" ou "homolog". Homologação exige atlas-db "atlas-<nome>". Ausente/inválido: nenhum banco é aberto. -->
 <meta name="atlas-env" content="production">
-<meta name="atlas-version" content="0.5.0">
+<meta name="atlas-version" content="0.5.1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https://tile.openstreetmap.org https://upload.wikimedia.org https://thumb.wikimedia.org; connect-src 'self' https://pt.wikipedia.org https://api.gdeltproject.org; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>ATLAS — Seu mundo, suas histórias</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -26,6 +26,8 @@
 <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
 </head>
 <body>
+<!-- Splash interna (0.5.1): cobre a abertura no mesmo verde da splash do Android e some quando o app fica pronto (html[data-ready]). -->
+<div id="splash" class="splash" aria-hidden="true"><img src="icons/atlas-splash.png" alt="" width="720" height="720" decoding="async" fetchpriority="high"></div>
 <div class="layout">
   <aside aria-label="Navegação lateral">
     <div class="brand"><span class="brandmark"><img src="icons/atlas-192.png" alt="" width="40" height="40"></span><span>ATLAS</span></div>

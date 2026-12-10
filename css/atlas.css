@@ -558,3 +558,13 @@ details.bucket > summary { font-size: 14px; color: var(--muted); }
 .choiceset .chips.scroll .chip { scroll-snap-align: start; }
 .scrollhint { font-weight: 500; font-size: 12px; color: var(--muted); margin-left: 6px; }
 @media (min-width: 900px) { .scrollhint { display: none; } }
+
+/* 0.5.1: splash interna em tela cheia. Mesmo verde do fundo da arte e do background_color do manifest (#01462C),
+   para emendar sem salto com a splash nativa do Android. Some assim que o app marca html[data-ready="1"]
+   (sem espera artificial); a animação de 6 s é só uma saída de segurança se o app não conseguir iniciar. */
+.splash { position: fixed; inset: 0; z-index: 2147483000; display: grid; place-items: center; background: #01462c;
+  transition: opacity .25s ease-out, visibility 0s linear .25s; animation: splash-safety 0s linear 6s forwards; }
+.splash img { width: min(86vmin, 520px); height: auto; aspect-ratio: 1 / 1; }
+html[data-ready="1"] .splash { opacity: 0; visibility: hidden; pointer-events: none; }
+@keyframes splash-safety { to { opacity: 0; visibility: hidden; pointer-events: none; } }
+@media (prefers-reduced-motion: reduce) { .splash { transition: none; } }

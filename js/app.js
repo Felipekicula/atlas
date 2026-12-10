@@ -12,13 +12,13 @@ import { exploreUI, defaultDiscState } from './explore-ui.js';
 import { browserDiscovery } from './discovery/index.js';
 import { normLibrary } from './library.js';
 import * as store from './store.js';
-import { $, ico, btn, data, toast, modal, field, moneyField, area, select, optional, more, compressImage, setModalHooks } from './ui.js';
+import { $, ico, btn, data, toast, modal, field, moneyField, area, select, optional, more, compressImage, setModalHooks, requestCloseModal, confirmDiscard, installSheetDrag } from './ui.js';
 import { maplink, itemLink, itemQuery, routeStops, routeURL, routeChunks, initMap, initHistoryMap, hasCoordsItem } from './maps.js';
 import { INTENTS, buildPrompt, appBase, hashPayload, decodePayload, parseConnect, readPasted, matchTrip, findDuplicate, findRescheduleTarget, applyConnect } from './connect.js';
 import { buildBackup, backupFileName, applyImport, migrateLegacy, buildPreMigrationBackup, buildLegacyBackup } from './backup.js';
-import { initPWA, pwa, isStandalone, isIOS, isOnline, promptInstall, applyUpdate } from './pwa.js';
+import { initPWA, pwa, isStandalone, isIOS, isOnline, promptInstall, applyUpdate, browserKind } from './pwa.js';
 
-const S = { disc: defaultDiscState(), library: normLibrary(null), arch: defaultArchState(), keptLate: new Set(), travelDay: '', travelTrip: '', fin: defaultFinState(), travelerNames: DEFAULT_TRAVELER_NAMES, snapshot: false, dataIssues: null, reorder: false, trips: [], activeId: null, view: 'home', day: '', filter: 'all', search: '', leaf: null, stale: false, meta: { lastBackupAt: null, changes: 0 }, persistAsked: false, showPlaces: true, myLoc: null, connectLoc: null, installDismissed: false, updateDismissed: false };
+const S = { disc: defaultDiscState(), library: normLibrary(null), arch: defaultArchState(), keptLate: new Set(), travelDay: '', travelTrip: '', fin: defaultFinState(), travelerNames: DEFAULT_TRAVELER_NAMES, snapshot: false, dataIssues: null, reorder: false, trips: [], activeId: null, view: 'home', day: '', filter: 'all', search: '', leaf: null, stale: false, meta: { lastBackupAt: null, changes: 0 }, persistAsked: false, showPlaces: true, myLoc: null, connectLoc: null, updateDismissed: false };
 const photoUrls = new Map();
 const categories = Object.entries(CATEGORIES).map(([k, v]) => [k, v[0]]);
 
@@ -200,6 +200,8 @@ function onPopState(e) {
     return;
   }
   if ($('modal').open) {
+    // BUG-001: Voltar com alterações não salvas pede confirmação; se o usuário desistir, o painel fica e a entrada volta.
+    if (!confirmDiscard()) { push(viewState({ modal: 1 })); modalEntry = 'pushed'; return; }
     if ($('modalform')?.dataset.kind === 'cxpreview') clearPending();
     closingByPop = true;
     $('modal').close();
@@ -294,17 +296,46 @@ function tripTop(x) {
     `<nav class="triptabs" id="tripnav" aria-label="Seções da viagem">${TRIP_TABS.map(([v, l, i]) => `<button type="button" class="${S.view === v ? 'active' : ''}" data-act="go" data-v="${v}"${S.view === v ? ' aria-current="page"' : ''}>${ico(i)}<span>${l}</span>${v === 'expenses' && finQuality(x).review ? '<span class="dotbadge sm" aria-hidden="true"></span>' : ''}</button>`).join('')}</nav>`;
 }
 const quick = (i, l, act, d = {}) => `<button type="button" class="quick" ${data({ act, ...d })}><span class="tile">${ico(i)}</span>${l}</button>`;
-/** Convite discreto de instalação: só fora do modo instalado, quando o navegador permite, até o usuário dispensar. */
+/**
+ * Cartão de instalação (BUG-002, 0.5.3): permanente em Início sempre que o ATLAS roda no navegador (some só no modo
+ * instalado). Sem "Agora não": cancelar a instalação nunca remove a opção. Texto em largura total e botão grande.
+ */
+const installButton = (id = '') => `<button type="button" class="btn primary installbtn" data-act="install"${id ? ` id="${id}"` : ''}>${ico('download')} Instalar ATLAS</button>`;
 function installRow() {
-  if (isStandalone() || S.installDismissed || !(pwa.canPrompt || isIOS())) return '';
-  return `<div class="card row wrap installrow section" id="installrow"><span class="tile appicon"><img src="icons/atlas-192.png" alt="" width="44" height="44"></span><div class="grow"><h3>Instalar o ATLAS</h3><p class="small muted">Abre como app, em tela cheia, e funciona sem internet depois da primeira abertura.</p></div>${isIOS() ? btn('Como instalar', 'installHelp', 'sm') : btn('Instalar', 'install', 'sm primary')}${btn('Agora não', 'installDismiss', 'sm ghost')}</div>`;
+  if (isStandalone()) return '';
+  return `<div class="card section installcard" id="installrow"><div class="installhead"><span class="tile appicon"><img src="icons/atlas-192.png" alt="" width="44" height="44"></span><h3>Instalar o ATLAS</h3></div><p class="small muted">Abre como app, em tela cheia, e funciona sem internet depois da primeira abertura.</p>${installButton()}</div>`;
+}
+/** Configurações: a mesma opção de instalar, ou a confirmação de que já está rodando como app. */
+function installSettings() {
+  return `<section class="section" id="installsettings"><div class="sectionhead"><h2>Aplicativo</h2></div><div class="card">` +
+    (isStandalone() ? `<p class="small">O ATLAS está instalado e aberto como aplicativo.</p>` : `<p class="small muted">Instale para abrir o ATLAS como aplicativo, em tela cheia e sem internet.</p>${installButton('installsettingsbtn')}`) +
+    `</div></section>`;
 }
 function netUI() {
   $('netstatus').classList.toggle('hidden', isOnline());
   $('updatebar').classList.toggle('hidden', !pwa.updateReady || S.updateDismissed);
 }
+/** Instruções por navegador quando não há prompt nativo disponível (BUG-002). Nunca anuncia instalação concluída. */
+const INSTALL_STEPS = {
+  'ios-safari': ['No iPhone ou iPad', ['No <b>Safari</b>, toque em <b>Compartilhar</b> (quadrado com seta para cima).', 'Escolha <b>Adicionar à Tela de Início</b>.', 'Toque em <b>Adicionar</b>. O ATLAS aparece como app.']],
+  'ios-other': ['No iPhone ou iPad (Chrome, Edge ou Firefox)', ['Com o iOS 16.4 ou mais recente, toque em <b>Compartilhar</b> (na barra de endereço ou no menu do navegador).', 'Escolha <b>Adicionar à Tela de Início</b> e toque em <b>Adicionar</b>.', 'Se a opção não aparecer (iOS anterior ao 16.4), abra este endereço no <b>Safari</b> e faça o mesmo.']],
+  samsung: ['No Samsung Internet', ['Toque no ícone de <b>instalação</b> na barra de endereço, se aparecer; ou', 'toque no menu <b>☰</b> (barra inferior) → <b>Adicionar página a</b> → <b>Tela de início</b>.', 'Confirme em <b>Adicionar</b>.']],
+  'chrome-android': ['No Chrome', ['Toque no menu <b>⋮</b> (canto superior direito).', 'Escolha <b>Instalar app</b> (ou <b>Adicionar à tela inicial</b> → <b>Instalar</b>).']],
+  'edge-android': ['No Edge', ['Toque no menu <b>…</b> (barra inferior).', 'Escolha <b>Adicionar ao telefone</b> ou <b>Instalar app</b>.']],
+  'opera-android': ['No Opera', ['Toque no menu <b>⋮</b>.', 'Escolha <b>Adicionar a…</b> → <b>Tela inicial</b>.']],
+  'firefox-android': ['No Firefox', ['Toque no menu <b>⋮</b>.', 'Escolha <b>Instalar</b> (ou <b>Adicionar à tela inicial</b>).']],
+  'chrome-desktop': ['No Chrome do computador', ['Clique no ícone de <b>instalação</b> no fim da barra de endereço; ou', 'menu <b>⋮</b> → <b>Transmitir, salvar e compartilhar</b> → <b>Instalar página como app</b>.']],
+  'edge-desktop': ['No Edge do computador', ['Clique no ícone de <b>instalação</b> na barra de endereço; ou', 'menu <b>…</b> → <b>Aplicativos</b> → <b>Instalar este site como um aplicativo</b>.']],
+  'safari-mac': ['No Safari do Mac', ['Menu <b>Arquivo</b> → <b>Adicionar ao Dock</b>.']],
+  'firefox-desktop': ['No Firefox do computador', ['O Firefox para computador não instala apps da web.', 'Abra este endereço no <b>Chrome</b>, no <b>Edge</b> ou no <b>Safari</b> para instalar. Seus dados ficam em cada navegador.']],
+  other: ['Neste navegador', ['Abra o menu do navegador.', 'Procure <b>Instalar app</b> ou <b>Adicionar à tela inicial</b>.', 'Se não existir, abra o endereço no <b>Chrome</b>, no <b>Samsung Internet</b> ou no <b>Safari</b>.']],
+};
 function installHelp() {
-  modal('Instalar no iPhone ou iPad', `<ol class="steps"><li>No <b>Safari</b>, toque em <b>Compartilhar</b> (quadrado com seta para cima).</li><li>Escolha <b>Adicionar à Tela de Início</b>.</li><li>Toque em <b>Adicionar</b>. O ATLAS aparece como app.</li></ol><div class="note">No iPhone, o app da tela de início guarda os dados separados do Safari. Se você já usa o ATLAS no Safari, exporte um backup aqui e importe no app instalado. Links do ChatGPT costumam abrir no Safari: no app instalado, use <b>Explorar → Colar resposta</b>.</div>`, async () => false, { submitLabel: 'Entendi', cancelLabel: 'Fechar' });
+  const kind = browserKind(), [where, steps] = INSTALL_STEPS[kind] || INSTALL_STEPS.other;
+  const ios = kind.startsWith('ios');
+  modal('Instalar o ATLAS', `<p class="small muted" data-browser="${esc(kind)}">${esc(where)}:</p><ol class="steps">${steps.map(x => `<li>${x}</li>`).join('')}</ol>` +
+    `<div class="note">${ios ? 'No iPhone, o app da tela de início guarda os dados separados do Safari. Se você já usa o ATLAS no Safari, exporte um backup aqui e importe no app instalado. Links do ChatGPT costumam abrir no Safari: no app instalado, use <b>Explorar → Colar resposta</b>.' : 'Se o ATLAS já estiver instalado neste aparelho, o navegador pode não oferecer a instalação de novo: abra o ATLAS pelo ícone. Os dados ficam no navegador em que o app foi instalado.'}</div>`,
+    async () => false, { submitLabel: 'Entendi', cancelLabel: 'Fechar', kind: 'installhelp' });
 }
 function backupDue() {
   const { lastBackupAt: lb, changes } = S.meta;
@@ -374,8 +405,9 @@ function settings() {
     `<section class="section"><div class="sectionhead"><h2>Dados e backup</h2></div><div class="card"><h3>Cópia de segurança</h3><p class="small muted" style="margin-top:4px">Seus dados ficam só neste navegador. Exporte um arquivo para guardar ou levar a outro aparelho.</p><p class="small muted" id="backupstatus" style="margin-top:6px">${esc(backupStatus())}</p><div class="row wrap" style="margin-top:12px">${btn(ico('download') + ' Exportar backup', 'export', 'primary')}${btn(ico('upload') + ' Importar', 'import')}</div></div>` +
     (S.snapshot ? `<div class="card" id="recovery" style="margin-top:10px"><h3>Recuperação</h3><p class="small muted" style="margin:4px 0 12px">Cópia dos dados de antes da atualização de formato (viagens e fotos, valores originais), importável também na versão anterior. O formato da versão anterior é uma exportação parcial: não guarda previsões, divisões, acertos nem categorias.</p><div class="row wrap">${btn('Cópia anterior à atualização', 'exportPre', 'sm')}${btn('Formato da versão anterior (parcial)', 'exportLegacy', 'sm')}</div></div>` : '') +
     (issues?.total ? `<div class="note warn" id="dataissues">A atualização encontrou ${plural(issues.total, 'valor financeiro inválido', 'valores financeiros inválidos')} nos dados antigos. Eles foram preservados para revisão (não viraram zero) e aparecem marcados em Finanças.${reviewTrips().length ? `<div class="row wrap" style="margin-top:8px">${reviewTrips().map(t => btn('Revisar ' + esc(t.title), 'reviewFinance', 'sm', { id: t.id })).join('')}</div>` : ''}</div>` : '') +
-    backupNote() + `</section>` + installRow() +
+    backupNote() + `</section>` +
     `<section class="section"><div class="sectionhead"><h2>ATLAS Connect</h2></div><div class="card"><p class="small muted">Recurso opcional: gera um texto com o contexto da viagem para você colar no ChatGPT e traz as sugestões de volta. Nada é enviado automaticamente.</p><div class="row wrap" style="margin-top:12px">${btn(ico('chat') + ' Planejar com ChatGPT', 'connect', 'sm')}${btn('Colar resposta', 'importSuggestions', 'sm')}</div></div></section>` +
+    installSettings() +
     `<section class="section"><div class="sectionhead"><h2>Sobre</h2></div><div class="card small muted"><p>ATLAS ${esc(document.querySelector('meta[name="atlas-version"]')?.content || '')} · sem conta, sem servidor, sem assinatura.</p><p style="margin-top:4px">Banco de dados local: <b>${esc(cfg.name || '—')}</b>${cfg.env === 'homolog' ? ' (homologação)' : ''}.</p></div></section>` +
     `<section class="section"><div class="sectionhead"><h2>Créditos e licenças</h2></div><div class="card small muted credits">${CREDITS.map(([t, d, u]) => `<p><b>${esc(t)}</b>: ${u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(d)}</a>` : esc(d)}</p>`).join('')}</div></section>`;
 }
@@ -1092,7 +1124,7 @@ const ACTIONS = {
   exportPre: () => exportPre(),
   exportLegacy: () => exportLegacy(),
   import: () => $('importfile').click(),
-  closeModal: () => { if ($('modalform')?.dataset.kind === 'cxpreview') clearPending(); $('modal').close(); },
+  closeModal: () => { requestCloseModal(); }, // BUG-001: confirma antes de descartar alterações; onDiscard limpa a prévia
   cxCopy: async () => {
     try { await navigator.clipboard.writeText(JSON.stringify(S.cx.raw)); } catch { throw new Error('Não consegui copiar. Volte ao ChatGPT e copie a resposta de lá.'); }
     toast('Copiado. No app instalado, abra Explorar → Colar resposta.');
@@ -1103,9 +1135,14 @@ const ACTIONS = {
     if (applyUpdate()) toast('Atualizando o ATLAS…');
   },
   dismissUpdate: () => { S.updateDismissed = true; netUI(); },
-  install: async () => { if (await promptInstall()) toast('ATLAS instalado.'); render(); },
+  // BUG-002: prompt nativo quando existe; senão, instruções do navegador. "ATLAS instalado" só no evento appinstalled.
+  install: async () => {
+    const r = await promptInstall();
+    if (r === 'unavailable') return installHelp();
+    toast(r === 'accepted' ? 'Instalação iniciada. Quando o navegador concluir, o ATLAS aparece entre os seus apps.' : 'Instalação cancelada. A opção continua disponível em Início e em Configurações.');
+    render();
+  },
   installHelp: () => installHelp(),
-  installDismiss: () => { S.installDismissed = true; store.setMeta('installDismissed', true).catch(() => {}); render(); },
 };
 const NEEDS_TRIP = new Set(['travelExit', 'travelDay', 'travelKeep', 'travelResched', 'travelOpen', 'travelMemory', 'travelAdd', 'viewReceipt', 'removeReceipt', 'archiveInvalidTransfer', 'restoreArchivedTransfer', 'expenseOnDay', 'finTab', 'finStatus', 'finClear', 'planExpense', 'expenseDetail', 'markPaidSheet', 'editBudget', 'keepBudgetUndefined', 'dropInvalidTransfer', 'newTransfer', 'editTransfer', 'deleteTransfer', 'exportCSV', 'expFromActivity', 'quickExpense', 'eventDetail', 'reorder', 'tripMenu', 'addEvent', 'editEvent', 'deleteEvent', 'toggleDone', 'move', 'addToItinerary', 'newPlace', 'editPlace', 'deletePlace', 'newExpense', 'deleteExpense', 'editExpense', 'deleteExpenseModal', 'locate', 'newMemory', 'deleteMemory', 'finishTrip']);
 
@@ -1164,7 +1201,8 @@ function bindEvents() {
     const typed = [...box.querySelectorAll('input[name=tname]')].map(i => i.value);
     box.innerHTML = travelerNameFields(typed, e.target.value);
   });
-  $('modal').addEventListener('cancel', () => { if ($('modalform')?.dataset.kind === 'cxpreview') clearPending(); });
+  // Esc / gesto Voltar que fecha o diálogo direto (CloseWatcher): confirma o descarte (BUG-001).
+  $('modal').addEventListener('cancel', e => { if (!confirmDiscard()) { e.preventDefault(); return; } if ($('modalform')?.dataset.kind === 'cxpreview') clearPending(); });
   $('importfile').addEventListener('change', e => guard(async () => {
     const file = e.target.files[0];
     e.target.value = '';
@@ -1189,10 +1227,11 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
-  initPWA(() => { netUI(); if (!$('modal').open && (S.view === 'home' || S.view === 'map')) render(); });
+  initPWA(() => { netUI(); if (!$('modal').open && (S.view === 'home' || S.view === 'map' || S.view === 'settings')) render(); }, { onInstalled: () => toast('ATLAS instalado.') });
   store.onBlocked(e => toast(e.message, { error: true }));
   installModalHistory();
-  setModalHooks({ onOpen: onModalOpened });
+  setModalHooks({ onOpen: onModalOpened, onDiscard: () => { if ($('modalform')?.dataset.kind === 'cxpreview') clearPending(); } });
+  installSheetDrag($('modal'));
   try { history.replaceState(viewState(), ''); } catch { /* sem histórico */ }
   try {
     await store.open();
@@ -1220,7 +1259,6 @@ async function init() {
   S.activeId = (await store.getMeta('activeTripId').catch(() => null)) || null;
   const b = await store.getMeta('backup').catch(() => null);
   if (b && typeof b === 'object') S.meta = { lastBackupAt: typeof b.lastBackupAt === 'string' ? b.lastBackupAt : null, changes: Number(b.changes) || 0 };
-  S.installDismissed = (await store.getMeta('installDismissed').catch(() => false)) === true;
   S.library = normLibrary(await store.getMeta('library').catch(() => null));
   render();
   if (msg) toast(msg, { error: msgError });

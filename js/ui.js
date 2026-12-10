@@ -45,9 +45,42 @@ export function toast(msg, { undo = null, action = null, onExpire = null, error 
 }
 
 // ---------- Modal (painel inferior no celular, janela central no desktop) ----------
-const hooks = { onOpen: null };
-/** O app registra aqui o que fazer ao abrir um painel (ex.: entrada no histórico para o botão Voltar). */
+const hooks = { onOpen: null, onDiscard: null };
+/**
+ * O app registra aqui o que fazer ao abrir um painel (ex.: entrada no histórico para o botão Voltar) e ao descartar
+ * um painel por ação do usuário (onDiscard, ex.: limpar uma prévia pendente).
+ */
 export const setModalHooks = h => Object.assign(hooks, h);
+
+// ---------- Alterações não salvas (BUG-001, 0.5.3) ----------
+// Na abertura (e após salvar sem fechar), guarda os valores do formulário; fechar por ação do usuário (X, Cancelar,
+// Esc, Voltar do Android, arrastar a barrinha) pede confirmação se algo mudou. Salvar não pede confirmação.
+let snapshot = null;
+const formState = f => {
+  if (!f) return '';
+  const parts = [];
+  for (const el of f.elements) {
+    if (!el.name || el.type === 'submit' || el.type === 'button') continue;
+    if (el.type === 'checkbox' || el.type === 'radio') parts.push(`${el.name}=${el.value}:${el.checked}`);
+    else if (el.type === 'file') parts.push(`${el.name}#${el.files?.length || 0}`);
+    else parts.push(`${el.name}=${el.value}`);
+  }
+  return parts.join('\u0001');
+};
+/** O formulário aberto tem alterações que ainda não foram salvas? */
+export const modalDirty = () => { const f = $('modalform'); return !!(f && $('modal').open && snapshot !== null && formState(f) !== snapshot); };
+export const DISCARD_MSG = 'Descartar as alterações não salvas?';
+/** true = pode fechar (nada mudou ou o usuário confirmou o descarte). */
+export const confirmDiscard = () => !modalDirty() || confirm(DISCARD_MSG);
+/** Fechamento pedido pelo usuário: confirma o descarte, avisa o app (onDiscard) e fecha. Retorna se fechou. */
+export function requestCloseModal() {
+  const m = $('modal');
+  if (!m.open) return true;
+  if (!confirmDiscard()) return false;
+  hooks.onDiscard?.();
+  m.close();
+  return true;
+}
 /**
  * Abre o modal. `submit(formData, form)` pode ser assíncrona e retornar a mensagem de sucesso.
  * A mensagem de sucesso só aparece depois que a gravação foi confirmada.
@@ -66,7 +99,7 @@ export function modal(title, body, submit, { extra = '', after = null, submitLab
     if (sb) sb.disabled = true;
     try {
       const msg = await submit(new FormData(form), form);
-      if (!keepOpen) { m.close(); after?.(); }
+      if (!keepOpen) { m.close(); after?.(); } else snapshot = formState(form);
       if (msg !== false) toast(msg || 'Alterações salvas.');
     } catch (err) {
       toast(err?.message || 'Não foi possível salvar. Nada foi alterado.', { error: true });
@@ -76,10 +109,46 @@ export function modal(title, body, submit, { extra = '', after = null, submitLab
     }
   };
   if (!m.open) { m.showModal(); hooks.onOpen?.(); }
+  snapshot = formState(form);
   m.scrollTop = 0;
   // Foco no primeiro campo (abre o teclado certo pelo inputmode); painéis sem campos focam o título.
   const first = form.querySelector('input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=file]),textarea:not([readonly]),select');
   if (first && !first.closest('details:not([open])')) first.focus(); else { const h = $('modaltitle'); h.tabIndex = -1; h.focus(); }
+}
+
+// ---------- Arrastar a barrinha para fechar (BUG-001, 0.5.3) ----------
+// Só no painel inferior (celular, < 900 px) e só pelo cabeçalho (barrinha e título): campos, listas, mapas e a rolagem
+// interna do formulário não são afetados. Passou de 30% da altura (máx. 160 px) ou foi um gesto rápido → fecha
+// (com a confirmação de descarte); senão, volta ao lugar.
+export function installSheetDrag(m = $('modal')) {
+  const sheet = () => !matchMedia('(min-width: 900px)').matches;
+  const reduce = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let drag = null;
+  const reset = () => { m.style.transform = ''; m.style.transition = ''; };
+  m.addEventListener('close', reset);
+  m.addEventListener('pointerdown', e => {
+    const head = e.target.closest?.('.modalhead');
+    if (!head || !m.contains(head) || e.target.closest('button, a, input, select, textarea') || !e.isPrimary || !sheet()) return;
+    drag = { id: e.pointerId, y0: e.clientY, t0: e.timeStamp, dy: 0, h: m.getBoundingClientRect().height };
+    try { m.setPointerCapture(e.pointerId); } catch { /* ponteiro já liberado */ }
+    m.style.transition = 'none';
+  });
+  m.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag.dy = Math.max(0, e.clientY - drag.y0);
+    m.style.transform = drag.dy ? `translateY(${drag.dy}px)` : '';
+  });
+  const end = e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const { dy, h, t0 } = drag, v = dy / Math.max(1, e.timeStamp - t0);
+    drag = null;
+    const closeIt = e.type === 'pointerup' && (dy > Math.min(160, h * 0.3) || (v > 0.6 && dy > 40));
+    if (closeIt && requestCloseModal()) return;
+    m.style.transition = reduce() ? 'none' : 'transform .2s ease-out';
+    m.style.transform = '';
+  };
+  m.addEventListener('pointerup', end);
+  m.addEventListener('pointercancel', end);
 }
 
 export const field = (l, n, v = '', type = 'text', more = '') =>

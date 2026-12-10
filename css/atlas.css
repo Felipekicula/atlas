@@ -11,6 +11,8 @@
   --navh: 64px; color-scheme: light;
 }
 * { box-sizing: border-box; }
+/* BUG-001 (0.5.3): sem "puxar para atualizar" nem efeito de borda do navegador; a rolagem normal continua. */
+html, body { overscroll-behavior-y: none; }
 html { -webkit-text-size-adjust: 100%; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; overflow-x: hidden; }
 button, input, select, textarea { font: inherit; color: inherit; }
@@ -212,6 +214,9 @@ aside { display: none; }
 dialog#modal { border: 0; padding: 0; margin: auto auto 0; width: 100%; max-width: 560px; max-height: 92dvh; border-radius: 26px 26px 0 0; background: var(--paper); color: var(--ink); box-shadow: 0 -20px 60px #0003; overflow: hidden; display: flex; flex-direction: column; }
 dialog#modal:not([open]) { display: none; }
 dialog#modal::backdrop { background: #17281f73; }
+/* BUG-001: o painel não encadeia rolagem para a página; o cabeçalho (barrinha) é a alça de arrastar para fechar. */
+dialog#modal { overscroll-behavior: contain; }
+.modalhead { touch-action: none; }
 dialog#modal[open] { animation: sheetin .22s ease-out; }
 @keyframes sheetin { from { transform: translateY(30px); opacity: .4; } to { transform: none; opacity: 1; } }
 .modalhead { display: flex; align-items: center; gap: 8px; padding: 10px 12px 6px 20px; position: relative; flex: none; }
@@ -570,3 +575,12 @@ html.splash-out .splash { opacity: 0; visibility: hidden; pointer-events: none; 
 html.splash-off .splash { display: none; }
 @keyframes splash-safety { to { opacity: 0; visibility: hidden; pointer-events: none; } }
 @media (prefers-reduced-motion: reduce) { .splash { transition: none; } }
+
+/* BUG-002 (0.5.3): cartão de instalação permanente no navegador. Texto em largura total (sem coluna estreita) e botão
+   grande de largura integral "Instalar ATLAS"; o mesmo botão aparece em Configurações → Aplicativo. */
+.installcard .installhead { display: flex; align-items: center; gap: 12px; }
+.installcard .installhead h3 { margin: 0; }
+.installcard > p { margin: 10px 0 14px; }
+.installbtn { width: 100%; min-height: 52px; font-size: 16px; }
+#installsettings .card > p { margin: 0 0 12px; }
+#installsettings .card > p:last-child { margin: 0; }

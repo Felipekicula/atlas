@@ -255,8 +255,11 @@ details > .formgrid { padding: 4px 0 6px; }
 .steps { padding-left: 20px; display: grid; gap: 8px; }
 
 /* avisos */
-.toast { position: fixed; z-index: 60; left: 50%; bottom: calc(var(--navh) + 18px + var(--safe-b)); transform: translateX(-50%); width: max-content; max-width: calc(100% - 28px); display: none; align-items: center; gap: 12px; padding: 12px 16px; border-radius: 15px; background: var(--forest); color: #fff; font-size: 14px; box-shadow: 0 8px 28px #0003; }
+.toast { position: fixed; z-index: 60; left: 50%; bottom: calc(var(--navh) + 18px + var(--safe-b) + var(--kb, 0px)); transform: translateX(-50%); width: max-content; max-width: calc(100% - 28px); display: none; align-items: center; gap: 12px; padding: 12px 16px; border-radius: 15px; background: var(--forest); color: #fff; font-size: 14px; box-shadow: 0 8px 28px #0003; }
 .toast.error { background: #6d2a20; }
+/* BUG-004 (0.5.5): com um painel aberto o aviso ocupa um espaço próprio no rodapé, acima dos botões (camada superior,
+   interativo; não cobre campos nem botões). Fora de painel continua flutuando como sempre. */
+.modalfoot > .toast.inpanel { position: static; transform: none; flex: 1 1 100%; width: auto; max-width: none; box-shadow: none; }
 .toastbtn { min-height: 40px; padding: 0 12px; border-radius: 10px; background: #ffffff26; color: #fff; font-weight: 700; }
 .updatebar { position: sticky; top: calc(60px + var(--safe-t)); z-index: 19; margin: 0 14px; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 14px; background: var(--forest); color: #fff; font-size: 14px; }
 .updatebar span { flex: 1; }
@@ -277,7 +280,7 @@ details > .formgrid { padding: 4px 0 6px; }
   #app { padding-bottom: 48px; }
   .appbar .brand { display: none; }
   .fab { bottom: 28px; right: 32px; }
-  .toast { bottom: 28px; }
+  .toast { bottom: calc(28px + var(--kb, 0px)); }
   dialog#modal { margin: auto; border-radius: 26px; max-height: 86dvh; }
   .modalfoot { padding-bottom: 16px; }
   .gallery, .placelist { grid-template-columns: repeat(2, minmax(0, 1fr)); }

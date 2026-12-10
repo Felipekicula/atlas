@@ -13,33 +13,84 @@ export const data = (o = {}) => Object.entries(o).map(([k, v]) => `data-${k}="${
 export const btn = (label, act, cls = '', d = {}) => `<button type="button" class="btn ${cls}" data-act="${act}" ${data(d)}>${label}</button>`;
 
 // ---------- Toast (com "Desfazer" opcional) ----------
-let toastTimer = 0, pendingExpire = null;
+let toastTimer = 0, pendingExpire = null, toastEl = null, toastWired = false;
+/** Rodapé do painel aberto, onde o aviso ocupa um espaço próprio (BUG-004), ou null fora de painel. */
+const panelFoot = () => { const m = $('modal'); return m?.open ? m.querySelector('.modalfoot') : null; };
+/**
+ * O aviso entra ou sai do rodapé do painel (muda a altura dele): rola o formulário pela mesma diferença para que o
+ * conteúdo logo acima dos botões continue à vista, em vez de ficar coberto. Sem efeito fora de painel.
+ */
+function keepAboveFoot(change) {
+  const foot = toastEl && toastEl.parentNode === panelFoot() ? toastEl.parentNode : null, f = $('modalform');
+  if (!foot || !f) { change(); return; }
+  // Topo do rodapé medido a partir da origem do conteúdo rolável: quanto ele subiu é quanto de conteúdo ficaria coberto
+  // (se o próprio painel cresceu, o conteúdo já subiu junto e só a diferença é rolada).
+  const edge = () => foot.getBoundingClientRect().top - (f.getBoundingClientRect().top - f.scrollTop);
+  const y0 = edge();
+  change();
+  const d = Math.round(y0 - edge());
+  if (d > 0 && f.scrollHeight > f.clientHeight) f.scrollTop += d;
+}
 function hideToast(expired) {
-  $('toast').style.display = 'none';
+  keepAboveFoot(() => { (toastEl || $('toast')).style.display = 'none'; });
   const fn = pendingExpire;
   pendingExpire = null;
   if (expired && fn) fn();
 }
+/**
+ * BUG-004 (0.5.5): um painel aberto (<dialog> com showModal) fica na camada superior do navegador e deixa o resto da
+ * página inerte. Um aviso no <body> ficava atrás dele: invisível no celular e sem toque (o "Desfazer" era inalcançável).
+ * Enquanto houver painel aberto, o aviso ocupa um espaço reservado no rodapé do painel, logo acima dos botões (não
+ * cobre campos nem botões); ao fechar, volta ao <body>, flutuando como sempre.
+ * Fora de painel, com teclado virtual que só reduz a área visível (sem redimensionar a página), sobe acima do teclado.
+ */
+function placeToast() {
+  const el = toastEl ||= $('toast'), m = $('modal');
+  if (!el) return;
+  if (!toastWired && m) {
+    toastWired = true;
+    m.addEventListener('close', placeToast);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', layoutToast);
+    vv?.addEventListener('scroll', layoutToast);
+    addEventListener('resize', layoutToast);
+  }
+  const foot = panelFoot(), host = foot || document.body;
+  if (el.parentNode !== host) { if (foot) host.prepend(el); else host.append(el); }
+  el.classList.toggle('inpanel', !!foot);
+  layoutToast();
+}
+function layoutToast() {
+  const el = toastEl;
+  if (!el) return;
+  // Teclado = campo de texto em foco e área visível bem menor que a página, sem zoom (barra do navegador e zoom não contam).
+  const vv = window.visualViewport, typing = document.activeElement?.matches?.('input, textarea, select, [contenteditable]');
+  const gap = vv && typing && Math.abs((vv.scale || 1) - 1) < 0.01 ? Math.round(innerHeight - vv.height - vv.offsetTop) : 0;
+  el.style.setProperty('--kb', (gap >= 120 ? gap : 0) + 'px');
+}
 export function toast(msg, { undo = null, action = null, onExpire = null, error = false } = {}) {
   if (undo) action = { label: 'Desfazer', fn: undo };
   if (pendingExpire) { const fn = pendingExpire; pendingExpire = null; fn(); }
-  const el = $('toast');
-  el.replaceChildren();
-  const span = document.createElement('span');
-  span.textContent = msg;
-  el.append(span);
-  if (action) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'toastbtn';
-    b.textContent = action.label;
-    b.onclick = () => { pendingExpire = null; hideToast(false); action.fn(); };
-    el.append(b);
-  }
+  placeToast();
+  const el = toastEl;
+  keepAboveFoot(() => {
+    el.replaceChildren();
+    const span = document.createElement('span');
+    span.textContent = msg;
+    el.append(span);
+    if (action) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'toastbtn';
+      b.textContent = action.label;
+      b.onclick = () => { pendingExpire = null; hideToast(false); action.fn(); };
+      el.append(b);
+    }
+    el.classList.toggle('error', !!error);
+    el.setAttribute('role', error ? 'alert' : 'status');
+    el.style.display = 'flex';
+  });
   pendingExpire = onExpire;
-  el.classList.toggle('error', !!error);
-  el.setAttribute('role', error ? 'alert' : 'status');
-  el.style.display = 'flex';
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => hideToast(true), action ? 9000 : error ? 6000 : 3200);
 }
@@ -109,6 +160,9 @@ export function modal(title, body, submit, { extra = '', after = null, submitLab
     }
   };
   if (!m.open) { m.showModal(); hooks.onOpen?.(); }
+  // Aviso visível (ex.: Desfazer em andamento) continua à frente do painel aberto ou redesenhado: o innerHTML acima o
+  // tira do painel e ele é recolocado aqui (a referência ao elemento é mantida em toastEl).
+  if (toastEl?.style.display === 'flex') placeToast();
   snapshot = formState(form);
   m.scrollTop = 0;
   // Foco no primeiro campo (abre o teclado certo pelo inputmode); painéis sem campos focam o título.

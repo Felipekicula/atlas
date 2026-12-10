@@ -1,31 +1,25 @@
-// ATLAS — Explorar (Fase F): descoberta de atrações, eventos e notícias do destino + lugares salvos.
-// Pesquisas só por ação explícita. Nada externo é salvo sem o usuário pedir; nada é inventado.
-// Não é inteligência artificial: a ordenação é um motor local de regras fixas (js/discovery/rank.js).
+// ATLAS — Explorar (0.6.0, Fase 3): destino e período em destaque, importação do Google Maps como ação principal,
+// atalhos externos contextualizados e lugares salvos. O ATLAS NÃO consulta serviços externos: os atalhos são links
+// montados localmente e abertos fora do app, por toque do usuário. A descoberta automática (Wikipedia e GDELT, Fase F)
+// saiu da interface e da distribuição (D-V2-73/D4); registros antigos e seus créditos continuam exibidos.
 import { esc, uid, fmt, fmtFull, fmtRange, dates, dayName, todayISO, isValidDate, normText, insertByTime } from './util.js';
 import { ico, btn, data, modal, field, select, area, optional, more, toast, conflictAlert } from './ui.js';
 import { normItem } from './model.js';
-import { DISC_CATS, makeResult, titleKey, distanceKm } from './discovery/normalize.js';
-import { rank, fmtDistance, SORTS } from './discovery/rank.js';
-import { newsTiming, classifyEvent, CLASS_LABEL, fmtSpan, fmtPartial } from './discovery/temporal.js';
-import { agendasFor, webSearchUrl } from './discovery/providers/agendas.js';
-import { PROVIDERS } from './discovery/index.js';
-import { normLibrary, fromResult, addSaved, findSaved, markVisited, unmarkVisited, removeSaved, normSaved } from './library.js';
-import { timeConflicts, visitedPlaces } from './journey.js';
-import { initResultsMap } from './maps.js';
+import { DISC_CATS, makeResult, titleKey, validCoords } from './discovery/normalize.js';
+import { fmtSpan } from './discovery/temporal.js';
+import { exploreShortcuts } from './discovery/providers/agendas.js';
+import { normLibrary, fromResult, addSaved, findSaved, markVisited, unmarkVisited, removeSaved, normSaved, parseShared, mapsLinkInfo, findImportDuplicates, addImported, completeSaved, updateSaved, LINK_KIND_LABEL, MAX_SHARED } from './library.js';
+import { timeConflicts } from './journey.js';
 
-const AREAS = [['know', 'Conheça'], ['during', 'Durante a viagem'], ['news', 'Notícias'], ['saved', 'Salvos']];
-const KM = [1, 3, 10];
-export const defaultDiscState = () => ({ init: false, area: 'know', city: '', cityInfo: null, tripId: '', start: '', end: '', q: '', cat: 'all', sort: 'relevance', view: 'list', km: 0, near: null, know: null, news: null, allNews: false, results: {} });
-const hhmm = ms => new Date(ms).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+export const defaultDiscState = () => ({ init: false, area: 'home', city: '', tripId: '', start: '', end: '' });
 const plural = (n, a, b) => `${n} ${n === 1 ? a : b}`;
 
 export function exploreUI(ctx) {
-  const { S, byId, mutate, render, toast: say, guard, isOnline, store, getDiscovery, tripPlaces, openTrip, planFromActivity, touched } = ctx;
+  const { S, byId, mutate, render, toast: say, guard, isOnline, store, tripPlaces, planFromActivity, touched } = ctx;
   const st = () => (S.disc ??= defaultDiscState());
   const lib = () => (S.library ??= normLibrary(null));
   const trips = () => S.trips.filter(t => t.status !== 'past').sort((a, b) => (a.start || '9999').localeCompare(b.start || '9999'));
   const period = () => (st().start ? { start: st().start, end: st().end || st().start } : null);
-  let ctl = { know: null, news: null };
 
   /** Contexto inicial: viagem ativa (cidade e datas), alterável. Sem viagem: escolhe-se a cidade. */
   function ensureContext() {
@@ -45,239 +39,74 @@ export function exploreUI(ctx) {
     return r;
   }
 
-  // ------------------------------------------------------------------ dados
-  const savedKeys = () => new Set(lib().places.flatMap(p => [p.extId, titleKey(p.title)]).filter(Boolean));
-  const visitedKeys = () => new Set([...visitedPlaces(S.trips).map(v => titleKey(v.title)), ...lib().places.filter(p => p.visited).map(p => titleKey(p.title))]);
-  const origin = () => {
-    const D = st();
-    if (D.near) return { ...D.near, near: true };
-    return D.cityInfo ? { lat: D.cityInfo.lat, lng: D.cityInfo.lng, label: `Centro de ${D.cityInfo.name}` } : null;
-  };
-  const rankCtx = () => {
-    const t = byId(st().tripId);
-    const interests = new Set((t?.interests || []).map(i => normText(i)).flatMap(i => Object.entries(DISC_CATS).filter(([, v]) => normText(v[0]).includes(i) || i.includes(normText(v[0]).split(' ')[0])).map(([k]) => k)));
-    if (st().cat !== 'all') interests.add(st().cat);
-    return { q: st().q, cats: interests, origin: origin(), saved: savedKeys(), visited: visitedKeys(), period: period() };
-  };
-  const findResult = id => [...(st().know?.items || []), ...(st().news?.items || [])].find(r => r.id === id) || null;
-
-  async function resolveCity(force = false) {
-    const D = st();
-    if (D.cityInfo && !force) return D.cityInfo;
-    if (!D.city) throw new Error('Informe a cidade ou região.');
-    const r = await getDiscovery().resolveCity(D.city);
-    if (r.error && !r.items.length) throw r.error; // mantém o código (offline, 429…) para a mensagem certa
-    if (!r.items.length) throw new Error(`Não encontramos “${D.city}” com coordenadas na Wikipedia. Tente o nome oficial da cidade.`);
-    D.cityInfo = r.items[0];
-    D.cityAlternatives = r.items.slice(1, 5);
-    return D.cityInfo;
-  }
-
-  /** Atrações (perto do centro, da sua localização ou pela pesquisa textual). */
-  async function loadKnow({ force = false } = {}) {
-    const D = st();
-    ctl.know?.abort();
-    const c = (ctl.know = new AbortController());
-    D.know = { status: 'loading', items: D.know?.items || [] };
-    render();
-    try {
-      const city = D.near ? null : await resolveCity();
-      const disc = getDiscovery();
-      const r = D.q
-        ? await disc.search({ text: D.q, city: D.cityInfo?.name || D.city, lat: (D.near || city)?.lat, lng: (D.near || city)?.lng }, { signal: c.signal, force })
-        : await disc.attractions({ lat: (D.near || city).lat, lng: (D.near || city).lng, city: D.cityInfo?.name || D.city || '', radiusKm: D.near ? 3 : 10 }, { signal: c.signal, force });
-      if (c !== ctl.know) return;
-      D.know = { status: r.error && !r.items.length ? 'error' : 'ok', ...r };
-    } catch (e) {
-      if (e.code === 'aborted') return;
-      D.know = { status: 'error', items: [], error: e };
-    }
-    render();
-  }
-  async function loadNews({ force = false } = {}) {
-    const D = st();
-    if (!D.city && !D.cityInfo) throw new Error('Informe a cidade ou região.');
-    ctl.news?.abort();
-    const c = (ctl.news = new AbortController());
-    D.news = { status: 'loading', items: D.news?.items || [] };
-    render();
-    try {
-      const r = await getDiscovery().news({ city: D.cityInfo?.name || D.city }, { signal: c.signal, force });
-      if (c !== ctl.news) return;
-      D.news = { status: r.error && !r.items.length ? 'error' : 'ok', ...r };
-    } catch (e) {
-      if (e.code === 'aborted') return;
-      D.news = { status: 'error', items: [], error: e };
-    }
-    render();
-  }
-
   // ------------------------------------------------------------------ pedaços de tela
   const neutral = cat => `<span class="discimg neutral" aria-hidden="true">${ico(DISC_CATS[cat]?.[1] || 'pin')}</span>`;
-  const thumb = r => (r.image ? `<span class="discimg"><img src="${esc(r.image.url)}" alt="" loading="lazy" decoding="async" data-cat="${esc(r.cat)}"></span>` : neutral(r.cat));
   const credit = img => (img ? `<p class="credit small muted">Imagem: ${esc(img.author)} · ${img.licenseUrl ? `<a href="${esc(img.licenseUrl)}" target="_blank" rel="noopener noreferrer">${esc(img.license)}</a>` : esc(img.license)}${img.page ? ` · <a href="${esc(img.page)}" target="_blank" rel="noopener noreferrer">Wikimedia Commons</a>` : ''}</p>` : '');
-  const statusLine = (res, provider) => {
-    if (!res || res.status === 'loading' || !res.at) return '';
-    const when = hhmm(res.at);
-    const src = PROVIDERS[provider]?.name || provider;
-    if (res.stale || (res.fromCache && res.error)) return `<p class="discstatus warn small">${ico('clock')} Guardado no aparelho, consultado em ${when} (${esc(src)}). ${res.error ? esc(res.error.message) : 'Pode estar desatualizado.'} Eventos e horários podem ter mudado.</p>`;
-    return `<p class="discstatus small muted">${res.fromCache ? 'Guardado no aparelho' : 'Consultado'} em ${when} · ${esc(src)} · ${btn('Atualizar', provider === 'gdelt' ? 'discNews' : 'discLoad', 'link', { force: 1 })}</p>`;
-  };
-  const errorBox = (res, retryAct) => {
-    const e = res?.error;
-    if (!e) return '';
-    const offline = e.code === 'offline';
-    return `<div class="alert ${offline ? '' : 'warn'}" role="status">${ico(offline ? 'info' : 'clock')}<div><b>${offline ? 'Sem conexão' : 'Provedor indisponível'}</b><p class="small">${esc(e.message)}${offline ? ' Roteiro, finanças, memórias, lugares salvos e o Acervo continuam funcionando.' : ''}</p>${e.code !== 'cooldown' && e.code !== 'disabled' ? btn(offline ? 'Tentar de novo (após reconectar)' : 'Tentar de novo', retryAct, 'sm', { force: 1 }) : ''}</div></div>`;
-  };
-
   function contextCard() {
     const D = st(), t = byId(D.tripId);
-    if (!D.city && !D.near) {
-      return `<form class="card ctxform" data-form="disccity"><label>Cidade ou região<input type="text" name="city" placeholder="Ex.: Lisboa" autocomplete="off" enterkeyhint="search" maxlength="80" required></label><button type="submit" class="btn primary">${ico('search')} Explorar</button>${trips().length ? `<p class="small muted">Ou ${btn('use uma viagem', 'discContext', 'link')} como ponto de partida.</p>` : ''}</form>`;
+    if (!D.city) {
+      return `<section class="card explorectx"><div class="eyebrow">Destino</div><h2 style="margin:4px 0 8px">Para onde você vai?</h2>` +
+        `<form class="ctxform" data-form="disccity"><label>Cidade ou região<input type="text" name="city" placeholder="Ex.: Lisboa" autocomplete="off" enterkeyhint="go" maxlength="80" required></label><button type="submit" class="btn primary">Usar este destino</button></form>` +
+        (trips().length ? `<p class="small muted" style="margin-top:8px">Ou ${btn('escolha uma viagem', 'discContext', 'link')} para usar a cidade e as datas dela.</p>` : '') + `</section>`;
     }
-    const where = D.near ? D.near.label : D.cityInfo ? D.cityInfo.name : D.city;
-    const sub = [period() ? fmtSpan(D.start, D.end) : 'Sem período', t ? t.title : 'Sem viagem'].join(' · ');
-    return `<div class="card ctxcard"><span class="tile">${ico(D.near ? 'locate' : 'pin')}</span><div class="grow"><div class="eyebrow">${D.near ? 'Perto de' : 'Destino'}</div><b class="break">${esc(where)}</b><div class="small muted">${esc(sub)}</div></div>${btn('Alterar', 'discContext', 'sm')}</div>` +
-      (D.near ? `<p class="small muted ctxnote">Distâncias em linha reta a partir da posição informada (não é o trajeto real). ${btn('Voltar ao destino', 'discNearOff', 'link')}</p>` : '');
+    const when = period() ? fmtSpan(D.start, D.end) : 'Período não definido';
+    return `<section class="card explorectx isset"><div class="row between wrap"><div class="grow"><div class="eyebrow">Destino</div><h2 class="break">${esc(D.city)}</h2>` +
+      `<div class="ctxwhen">${ico('calendar')} <span>${esc(when)}</span></div><div class="ctxtrip">${t ? `Viagem: ${esc(t.title)}` : 'Sem viagem vinculada'}</div></div>${btn('Alterar', 'discContext', 'sm light')}</div></section>`;
+  }
+
+  function importCard() {
+    return `<section class="card importcta"><div class="row"><span class="tile">${ico('pin')}</span><div class="grow"><h2 style="margin:0 0 4px">Escolheu um lugar no Google Maps?</h2>` +
+      `<p class="small muted" style="margin:0">Cole o link: o ATLAS guarda o lugar com o link original. Só o nome é obrigatório.</p></div></div>` +
+      `<div class="row wrap" style="margin-top:12px">${btn(ico('pin') + ' Importar do Google Maps', 'importPlace', 'primary', { trip: st().tripId || '' })}</div></section>`;
+  }
+
+  function shortcutsBlock() {
+    const D = st(), t = byId(D.tripId);
+    const list = exploreShortcuts({ city: D.city, stay: t?.stay || '', period: period() });
+    return `<section class="section"><div class="sectionhead"><h2>Descobrir em outros apps</h2></div>` +
+      (isOnline() ? '' : `<div class="alert" role="status">${ico('info')}<span class="grow"><b>Sem conexão.</b> Os atalhos abrem quando houver internet. Importar, lugares salvos e visitas funcionam normalmente.</span></div>`) +
+      `<div class="shortgrid">${list.map(x => `<a class="shortcut" href="${esc(x.url)}" target="_blank" rel="noopener noreferrer" data-shortcut="${esc(x.id)}"><span class="tile">${ico(x.icon)}</span><span class="grow"><b>${esc(x.label)}</b><span class="small muted">${esc(x.desc)}</span></span>${ico('external')}</a>`).join('')}</div>` +
+      (D.city ? '' : `<p class="small muted">Escolha um destino para ver pontos turísticos, restaurantes, eventos, compras e a agenda da cidade.</p>`) +
+      `<p class="small muted shortnote">Só quando você toca num atalho, o Google Maps ou o navegador abre uma pesquisa que pode incluir a cidade, a hospedagem ou o período da viagem. Nada é consultado automaticamente.</p></section>`;
+  }
+
+  function savedPreview() {
+    const D = st(), pending = lib().places.filter(p => !p.visited);
+    const here = pending.filter(p => D.city && titleKey(p.city) === titleKey(D.city));
+    const top = [...here, ...pending.filter(p => !here.includes(p))].slice(0, 3);
+    return `<section class="section"><div class="sectionhead"><h2>Lugares salvos</h2><span class="pill">${pending.length}</span>${btn('Ver todos ' + ico('chev'), 'discArea', 'sm ghost', { v: 'saved' })}</div>` +
+      (top.length ? `<div class="card list">${top.map(savedRow).join('')}</div>` : `<div class="card"><p class="small muted" style="margin:0">Nenhum lugar salvo ainda. Importe do Google Maps ou registre uma visita antiga.</p></div>`) +
+      `<div class="row wrap" style="margin-top:10px">${btn(ico('plus') + ' Registrar visita antiga', 'savedManual', 'sm')}</div></section>`;
   }
 
   function view() {
     ensureContext();
-    const D = st();
-    const tabs = `<div class="fintabs disctabs" role="tablist" aria-label="Áreas do Explorar">${AREAS.map(([k, l]) => `<button type="button" role="tab" aria-selected="${D.area === k}" class="${D.area === k ? 'active' : ''}" ${data({ act: 'discArea', v: k })}>${l}</button>`).join('')}</div>`;
-    const body = D.area === 'during' ? during() : D.area === 'news' ? news() : D.area === 'saved' ? saved() : know();
-    return `<div class="pagehead"><h1>Explorar</h1><p>Atrações, eventos e notícias do destino. As pesquisas só acontecem quando você pede.</p></div>` + contextCard() + `<div class="section">${tabs}</div>` + body;
+    if (st().area === 'saved') return savedPage();
+    return `<div class="pagehead"><h1>Explorar</h1><p>Descubra nos seus apps favoritos e traga para o ATLAS o que escolher.</p></div>` + contextCard() + importCard() + shortcutsBlock() + savedPreview();
   }
+  /** Sem mapa de resultados desde a Fase 3 (a descoberta automática saiu). */
+  const afterRender = () => null;
 
-  // ---------------- Conheça
-  function know() {
-    const D = st(), res = D.know;
-    if (!D.city && !D.near) return `<div class="empty"><h3>Escolha um destino.</h3><p>Funciona com ou sem viagem cadastrada.</p></div>` + nearCta();
-    const searchForm = `<form class="discsearch" data-form="discsearch" role="search"><label class="search grow">${ico('search')}<span class="sr">Pesquisar</span><input type="search" name="q" value="${esc(D.q)}" placeholder="Museu, parque, restaurante…" enterkeyhint="search" autocomplete="off" maxlength="80"></label><button type="submit" class="btn primary">Pesquisar</button></form>`;
-    if (!res) {
-      return searchForm + `<div class="card disccta"><p>Veja atrações permanentes, museus, parques e experiências ${D.near ? 'perto de você' : `de <b>${esc(D.cityInfo?.name || D.city)}</b>`} a partir da Wikipedia.</p><div class="row wrap">${btn(ico('compass') + ' Ver atrações', 'discLoad', 'primary')}${nearBtn()}</div><p class="small muted">Só a cidade (ou a posição que você escolher) é enviada. Nomes, finanças, fotos e roteiro nunca saem do aparelho.</p></div>`;
-    }
-    if (res.status === 'loading' && !res.items.length) return searchForm + `<div class="card discloading" role="status" aria-live="polite"><span class="spinner" aria-hidden="true"></span> Consultando a Wikipedia…</div>`;
-    const ctxR = rankCtx();
-    let ranked = rank(res.items, ctxR, D.sort === 'distance' && ctxR.origin ? 'distance' : 'relevance');
-    const counts = {};
-    for (const s of ranked) counts[s.r.cat] = (counts[s.r.cat] || 0) + 1;
-    if (D.cat !== 'all') ranked = ranked.filter(s => s.r.cat === D.cat);
-    const withXY = ranked.some(s => s.distance !== null);
-    if (D.km && withXY) ranked = ranked.filter(s => s.distance !== null && s.distance <= D.km);
-    const chips = `<div class="chips scroll discchips" role="group" aria-label="Categorias">${[['all', 'Todas', 'compass'], ...Object.entries(DISC_CATS).map(([k, v]) => [k, v[0], v[1]])].map(([k, l, i]) => {
-      const n = k === 'all' ? res.items.length : counts[k] || 0;
-      return `<button type="button" class="chipbtn ${D.cat === k ? 'active' : ''}" aria-pressed="${D.cat === k}" ${data({ act: 'discCat', v: k })} ${n || k === 'all' ? '' : 'disabled'}>${ico(i)} ${esc(l)} <small>${n}</small></button>`;
-    }).join('')}</div>`;
-    const tools = `<div class="disctools">${ctxR.origin && withXY ? `<select class="selectpill" data-on="discsort" aria-label="Ordenar"><option value="relevance" ${D.sort !== 'distance' ? 'selected' : ''}>Mais relevantes</option><option value="distance" ${D.sort === 'distance' ? 'selected' : ''}>Mais próximos</option></select><select class="selectpill" data-on="disckm" aria-label="Distância máxima"><option value="0">Sem limite</option>${KM.map(k => `<option value="${k}" ${D.km === k ? 'selected' : ''}>Até ${k} km</option>`).join('')}</select>` : ''}<div class="seg" role="group" aria-label="Visualização">${btn('Lista', 'discView', D.view === 'list' ? 'sm active' : 'sm', { v: 'list' })}${btn('Mapa', 'discView', D.view === 'map' ? 'sm active' : 'sm', { v: 'map' })}</div></div>`;
-    const list = ranked.length ? (D.view === 'map' ? mapBlock(ranked) : `<div class="disclist">${ranked.map(card).join('')}</div>`) : res.error && !res.items.length ? '' :
-      `<div class="empty"><h3>${res.items.length ? 'Nada com esses filtros.' : 'Nenhum resultado.'}</h3><p>${res.items.length ? 'Mude a categoria ou a distância.' : D.q ? 'Tente outra palavra ou veja as atrações gerais.' : 'A Wikipedia não tem atrações com coordenadas nesse raio.'}</p>${D.q ? btn('Ver atrações gerais', 'discClearQ', 'sm') : ''}</div>`;
-    return searchForm + errorBox(res, 'discLoad') + (res.items.length ? chips + tools : '') + statusLine(res, 'wikipedia') + list +
-      `<p class="small muted discfoot">Fonte: Wikipedia em português (texto CC BY-SA) e Wikimedia Commons (imagens com a licença indicada). Classificação e ordem calculadas no aparelho por regras fixas.${D.near ? '' : ' ' + nearBtn('link')}</p>`;
+  // ---------------- Salvos (lugares e eventos registrados; os antigos da Fase F continuam aqui, com créditos)
+  function savedRow(p) {
+    const sub = [p.kind === 'event' ? 'Evento' + (p.start ? ' · ' + fmtSpan(p.start, p.end) : ' · data a confirmar') : DISC_CATS[p.cat][0], p.city, p.link ? 'Google Maps' : p.sourceName,
+      p.visited ? (p.visitedAt ? 'visitado em ' + fmtFull(p.visitedAt) : 'visitado (data não informada)') : ''].filter(Boolean).join(' · ');
+    // Lista sem imagens remotas: abrir o Explorar ou os salvos não faz nenhuma requisição externa. A imagem licenciada de
+    // um registro antigo (Wikimedia Commons, com autor e licença) só carrega quando o usuário abre aquele registro.
+    return `<div class="finrow static savedrow">${neutral(p.cat)}<button type="button" class="grow linklike" ${data({ act: 'savedOpen', id: p.id })}><strong class="cardtitle">${esc(p.title)}</strong><span class="small muted">${esc(sub)}</span></button></div>`;
   }
-  const nearBtn = (cls = '') => btn(ico('locate') + ' Lugares próximos', 'discNear', cls);
-  const nearCta = () => `<div class="row wrap">${nearBtn()}</div>`;
-
-  function card(s) {
-    const r = s.r, isSaved = !!findSaved(lib(), { extId: r.id, title: r.title, city: r.city });
-    const meta = [DISC_CATS[r.cat][0], s.distance !== null ? `${fmtDistance(s.distance)} em linha reta` : r.lat === null ? 'sem coordenadas' : ''].filter(Boolean).join(' · ');
-    return `<article class="disccard"><button type="button" class="discmain" ${data({ act: 'discOpen', id: r.id })}>${thumb(r)}<span class="grow"><span class="eyebrow">${esc(meta)}</span><strong class="cardtitle">${esc(r.title)}</strong>${r.description ? `<span class="small muted clamp2">${esc(r.description)}</span>` : ''}${s.reasons.length ? `<span class="reasons">${s.reasons.slice(0, 2).map(x => `<span class="reason">${esc(x)}</span>`).join('')}</span>` : ''}</span></button><button type="button" class="iconbtn heartbtn ${isSaved ? 'on' : ''}" aria-pressed="${isSaved}" aria-label="${isSaved ? 'Remover dos salvos' : 'Salvar'}: ${esc(r.title)}" ${data({ act: 'discSave', id: r.id })}>${ico('heart')}</button></article>`;
-  }
-  function mapBlock(ranked) {
-    const pts = ranked.filter(s => s.r.lat !== null);
-    return `<div class="mapbox"><div id="discmap" class="leafmap" role="region" aria-label="Mapa dos resultados"></div><div id="discfallback" class="fallback">${ico('map')}<p class="small muted">${isOnline() ? 'Carregando o mapa…' : 'Sem conexão: o fundo do mapa não carrega offline.'}</p></div></div><p class="small muted">${plural(pts.length, 'resultado com coordenadas', 'resultados com coordenadas')}${ranked.length - pts.length ? ` · ${ranked.length - pts.length} sem coordenadas (só na lista)` : ''}. Mapa © OpenStreetMap.</p><div class="disclist compact">${ranked.slice(0, 30).map(card).join('')}</div>`;
-  }
-  function afterRender() {
-    const D = st();
-    if (S.view !== 'explore' || D.area !== 'know' || D.view !== 'map' || !document.getElementById('discmap')) return null;
-    if (!isOnline()) return null;
-    const ctxR = rankCtx();
-    let items = (D.know?.items || []).filter(r => D.cat === 'all' || r.cat === D.cat);
-    if (D.km && ctxR.origin) items = items.filter(r => { const d = distanceKm(ctxR.origin, r); return d !== null && d <= D.km; });
-    const m = initResultsMap(document.getElementById('discmap'), items, ctxR.origin);
-    if (m) document.getElementById('discfallback')?.classList.add('hidden');
-    return m;
-  }
-
-  // ---------------- Durante a viagem
-  function during() {
-    const D = st(), p = period();
-    if (!D.city && !D.cityInfo) return `<div class="empty"><h3>Escolha um destino.</h3><p>Informe a cidade e as datas para ver o que acontece no período.</p>${btn('Escolher destino e datas', 'discContext', 'primary')}</div>`;
-    const city = D.cityInfo?.name || D.city;
-    const head = p ? `<p class="small muted">Período: <b>${esc(fmtSpan(p.start, p.end))}</b>. Um evento entra aqui quando o intervalo de realização coincide com esse período — nunca pela data de publicação de uma notícia.</p>` : `<div class="alert">${ico('calendar')}<div><b>Sem período escolhido</b><p class="small">Escolha as datas para separar o que acontece durante a viagem.</p>${btn('Escolher datas', 'discContext', 'sm')}</div></div>`;
-    const ag = agendasFor(city);
-    const agenda = `<section class="section"><div class="sectionhead"><h2>Agenda oficial</h2></div>` + (ag.length ? ag.map(a => `<div class="card"><b>${esc(a.name)}</b><p class="small muted">${esc(a.why)}</p><p class="small"><b>Os eventos desta agenda não foram importados para o ATLAS.</b> Abra a agenda para consultar e, se quiser, registre o evento aqui.</p><div class="row wrap">${`<a class="btn sm primary" href="${esc(a.url)}" target="_blank" rel="noopener noreferrer">${ico('external')} Abrir agenda</a>`}${btn(ico('plus') + ' Registrar evento', 'discEvent', 'sm')}</div></div>`).join('') :
-      `<div class="card"><p class="small">Não conhecemos uma agenda oficial de ${esc(city)} com acesso permitido para leitura pelo app. Nenhum evento foi importado.</p><div class="row wrap"><a class="btn sm" href="${esc(webSearchUrl(city, p))}" target="_blank" rel="noopener noreferrer">${ico('external')} Pesquisar agenda na web</a>${btn(ico('plus') + ' Registrar evento', 'discEvent', 'sm')}</div></div>`) + `</section>`;
-    // Eventos registrados (salvos) desta cidade
-    const mine = lib().places.filter(x => x.kind === 'event' && (!x.city || titleKey(x.city) === titleKey(city)));
-    const mineHtml = mine.length ? bucketed(mine.map(x => ({ x, cls: classifyEvent(x, p) })), ({ x, cls }) => eventRow(x, cls)) : `<p class="small muted">Nenhum evento registrado para ${esc(city)}. Use “Registrar evento” com as datas da agenda oficial.</p>`;
-    // Menções em notícias
-    const res = D.news;
-    let newsHtml;
-    if (!res) newsHtml = `<div class="card"><p class="small">Procura notícias recentes que mencionem eventos em ${esc(city)}. Datas só são consideradas quando a notícia as escreve por completo (dia, mês e ano).</p>${btn(ico('news') + ' Procurar menções em notícias', 'discNews', 'sm')}</div>`;
-    else if (res.status === 'loading' && !res.items.length) newsHtml = `<div class="card discloading" role="status">${'<span class="spinner" aria-hidden="true"></span>'} Consultando o GDELT… (o serviço aceita uma consulta a cada 5 segundos)</div>`;
-    else {
-      const evs = res.items.filter(n => n.relevant).map(n => ({ n, t: newsTiming(n, p) })).filter(({ t }) => t.mentionsDate || t.status);
-      newsHtml = errorBox(res, 'discNews') + statusLine(res, 'gdelt') + (evs.length ? bucketed(evs.map(e => ({ ...e, cls: e.t.cls })), ({ n, t, cls }) => newsEventRow(n, t, cls)) : res.error ? `<p class="small muted">Consulte a agenda oficial enquanto o serviço de notícias não responde.</p>` : `<p class="small muted">Nenhuma notícia recente com data ou situação de evento identificável. Isso não significa que não haja eventos: consulte a agenda oficial.</p>`);
-    }
-    const recurring = (D.know?.items || []).filter(r => r.cat === 'event');
-    const recHtml = recurring.length ? `<section class="section"><div class="sectionhead"><h2>Eventos recorrentes</h2></div><p class="small muted">Da Wikipedia, sem datas desta edição: confirme na fonte.</p><div class="card list">${recurring.map(r => `<button type="button" class="listrow" ${data({ act: 'discOpen', id: r.id })}>${neutral('event')}<span class="grow"><strong class="cardtitle">${esc(r.title)}</strong><span class="small muted">${CLASS_LABEL.tbd}</span></span></button>`).join('')}</div></section>` : '';
-    return head + agenda + `<section class="section"><div class="sectionhead"><h2>Seus eventos</h2>${btn(ico('plus') + ' Registrar', 'discEvent', 'sm ghost')}</div>${mineHtml}</section>` +
-      `<section class="section"><div class="sectionhead"><h2>Mencionados em notícias</h2><span class="pill">Experimental</span></div><p class="small muted">Menções em notícias não confirmam eventos: confirme na agenda oficial ou no organizador.</p>${newsHtml}</section>` + recHtml;
-  }
-  /** Agrupa em: Durante sua viagem / Data a confirmar / Cancelados ou adiados / Com data / Fora do período (recolhido). */
-  function bucketed(rows, render1) {
-    const order = ['during', 'dated', 'tbd', 'cancelled', 'postponed'];
-    const groups = order.map(k => [k, rows.filter(r => r.cls === k)]).filter(([, l]) => l.length);
-    const out = rows.filter(r => r.cls === 'outside');
-    return groups.map(([k, l]) => `<div class="bucket"><h3 class="bucketh ${k}">${esc(CLASS_LABEL[k])} <span class="pill">${l.length}</span></h3><div class="card list">${l.map(render1).join('')}</div></div>`).join('') +
-      (out.length ? `<details class="bucket"><summary>${CLASS_LABEL.outside} (${out.length})</summary><div class="card list">${out.map(render1).join('')}</div></details>` : '');
-  }
-  function eventRow(x, cls) {
-    const when = x.start ? `${fmtSpan(x.start, x.end)}${x.time ? ' · ' + x.time : ' · horário não informado'}` : 'Data não informada';
-    return `<div class="eventrow"><div class="grow"><strong class="cardtitle">${esc(x.title)}</strong><div class="small muted">${esc(when)}${x.address ? ' · ' + esc(x.address) : ''}</div><div class="small muted">${x.sourceName ? 'Fonte: ' + esc(x.sourceName) : 'Registrado por você'}${x.fetchedAt ? ' · conferido em ' + esc(fmtFull(x.fetchedAt.slice(0, 10))) : ''}</div></div><div class="row wrap">${btn('Ao roteiro', 'savedRoteiro', 'sm', { id: x.id })}${btn('Detalhes', 'savedOpen', 'sm ghost', { id: x.id })}</div></div>`;
-  }
-  function newsEventRow(n, t, cls) {
-    const dateTxt = t.range ? `Data citada na notícia: ${fmtSpan(t.range.start, t.range.end)}` : t.partial.length ? `Menciona ${t.partial.slice(0, 2).map(fmtPartial).join(' e ')} (ano não informado)` : 'Sem data identificável';
-    const st2 = t.status ? ` · ${t.status === 'cancelled' ? 'a notícia fala em cancelamento' : 'a notícia fala em adiamento'}` : '';
-    return `<div class="eventrow"><div class="grow"><strong class="cardtitle">${esc(n.title)}</strong><div class="small">${esc(dateTxt + st2)}</div><div class="small muted">${esc(n.source.name)}${n.publishedAt ? ' · publicada em ' + esc(fmtFull(n.publishedAt.slice(0, 10))) : ''}</div></div><div class="row wrap"><a class="btn sm" href="${esc(n.source.url)}" target="_blank" rel="noopener noreferrer">${ico('external')} Abrir notícia</a>${btn('Registrar como evento', 'discEvent', 'sm ghost', { from: n.id })}</div></div>`;
-  }
-
-  // ---------------- Notícias
-  function news() {
-    const D = st();
-    if (!D.city && !D.cityInfo) return `<div class="empty"><h3>Escolha um destino.</h3></div>`;
-    const city = D.cityInfo?.name || D.city, res = D.news;
-    const intro = `<p class="small muted">Notícias recentes sobre ${esc(city)} com interesse para viagem (eventos, atrações, funcionamento, interdições, gastronomia e cultura). Mostramos título, fonte, data e link — o texto completo fica no site de origem.</p><p class="small muted discexp"><span class="pill">Experimental</span> O serviço de notícias (GDELT) ainda está em avaliação: a disponibilidade não foi comprovada e ele pode recusar ou não responder às consultas. Nenhuma notícia confirma um evento — consulte a agenda oficial.</p>`;
-    if (!res) return intro + `<div class="card disccta">${btn(ico('news') + ' Buscar notícias', 'discNews', 'primary')}<p class="small muted">Só o nome da cidade e termos fixos de turismo são enviados ao GDELT.</p></div>`;
-    if (res.status === 'loading' && !res.items.length) return intro + `<div class="card discloading" role="status"><span class="spinner" aria-hidden="true"></span> Consultando o GDELT… (uma consulta a cada 5 segundos)</div>`;
-    const rel = res.items.filter(n => n.relevant), other = res.items.filter(n => !n.relevant);
-    const shown = D.allNews ? [...rel, ...other] : rel;
-    const row = n => {
-      const t = newsTiming(n, period());
-      const tag = t.status ? CLASS_LABEL[t.status] : t.range ? (t.cls === 'during' ? 'Data citada durante sua viagem' : t.cls === 'outside' ? 'Data citada fora do período' : 'Data citada') : '';
-      return `<article class="newsitem"><a href="${esc(n.source.url)}" target="_blank" rel="noopener noreferrer" class="newslink"><strong>${esc(n.title)}</strong></a><div class="small muted">${esc(n.source.name)}${n.alsoIn?.length ? ` (+${n.alsoIn.length} ${n.alsoIn.length === 1 ? 'fonte' : 'fontes'})` : ''} · ${n.publishedAt ? 'publicada em ' + esc(fmtFull(n.publishedAt.slice(0, 10))) : 'data de publicação não informada'}</div>${tag ? `<span class="pill ${t.cls}">${esc(tag)}</span>` : ''}</article>`;
-    };
-    return intro + errorBox(res, 'discNews') + statusLine(res, 'gdelt') +
-      (shown.length ? `<div class="card list newslist">${shown.map(row).join('')}</div>` : res.error ? '' : `<div class="empty"><h3>Nenhuma notícia de interesse para viagem.</h3><p>${res.items.length ? 'Há outras notícias sobre a cidade, sem relação clara com turismo.' : 'O GDELT não retornou notícias recentes em português para esta cidade.'}</p></div>`) +
-      (res.error && !res.items.length ? '' : other.length ? `<div class="row wrap" style="margin-top:8px">${btn(D.allNews ? 'Mostrar só as de interesse para viagem' : `Mostrar também outras ${other.length} notícias`, 'discAllNews', 'sm ghost')}${btn(ico('refresh') + ' Atualizar', 'discNews', 'sm ghost', { force: 1 })}</div>` : `<div class="row wrap" style="margin-top:8px">${btn(ico('refresh') + ' Atualizar', 'discNews', 'sm ghost', { force: 1 })}</div>`) +
-      `<p class="small muted discfoot">Fonte: GDELT Project (índice de notícias; provedor experimental). A data exibida é a da publicação registrada pelo GDELT e não é a data de nenhum evento citado.</p>`;
-  }
-
-  // ---------------- Salvos
-  function saved() {
-    const D = st(), L = lib();
-    const city = D.cityInfo?.name || D.city;
-    const pending = L.places.filter(p => !p.visited && p.kind === 'place'), visited = L.places.filter(p => p.visited);
+  function savedPage() {
+    const D = st(), L = lib(), city = D.city;
+    const pending = L.places.filter(p => !p.visited), visited = L.places.filter(p => p.visited);
     const here = pending.filter(p => city && titleKey(p.city) === titleKey(city)), elsewhere = pending.filter(p => !here.includes(p));
-    const row = p => `<div class="finrow static savedrow">${p.image ? `<span class="discimg sm"><img src="${esc(p.image.url)}" alt="" loading="lazy"></span>` : neutral(p.cat)}<button type="button" class="grow linklike" ${data({ act: 'savedOpen', id: p.id })}><strong class="cardtitle">${esc(p.title)}</strong><span class="small muted">${esc([DISC_CATS[p.cat][0], p.city, p.visited ? (p.visitedAt ? 'visitado em ' + fmtFull(p.visitedAt) : 'visitado (data não informada)') : ''].filter(Boolean).join(' · '))}</span></button></div>`;
-    const t = ctx.trip();
-    return `<p class="small muted">Lugares salvos ficam no aparelho, independentes de viagem, e entram no backup.</p><div class="row wrap" style="margin:8px 0">${btn(ico('plus') + ' Registrar visita antiga', 'savedManual', 'sm')}</div>` +
-      (here.length ? `<section class="section"><div class="sectionhead"><h2>Em ${esc(city)}</h2><span class="pill">${here.length}</span></div><div class="card list">${here.map(row).join('')}</div></section>` : '') +
-      (elsewhere.length ? `<section class="section"><div class="sectionhead"><h2>${here.length ? 'Outros destinos' : 'Lugares salvos'}</h2><span class="pill">${elsewhere.length}</span></div><div class="card list">${elsewhere.map(row).join('')}</div></section>` : '') +
-      (!pending.length ? `<div class="empty"><p>Nenhum lugar salvo. Toque no coração de uma atração para guardá-la aqui.</p></div>` : '') +
-      (visited.length ? `<details class="section"><summary>Visitados (${visited.length})</summary><div class="card list">${visited.map(row).join('')}</div></details>` : '') +
-      (t ? `<section class="section"><div class="sectionhead"><h2 class="break">Sugestões da viagem “${esc(t.title)}”</h2></div>${tripPlaces(t)}</section>` : '');
+    const t = byId(D.tripId) || ctx.trip();
+    return `<div class="pagehead">${btn(ico('back') + ' Explorar', 'discArea', 'link', { v: 'home' })}<h1>Lugares salvos</h1><p>Ficam no aparelho, independentes de viagem, e entram no backup.</p></div>` +
+      `<div class="row wrap" style="margin:8px 0">${btn(ico('pin') + ' Importar do Google Maps', 'importPlace', 'sm primary', { trip: D.tripId || '' })}${btn(ico('plus') + ' Registrar visita antiga', 'savedManual', 'sm')}</div>` +
+      (here.length ? `<section class="section"><div class="sectionhead"><h2>Em ${esc(city)}</h2><span class="pill">${here.length}</span></div><div class="card list">${here.map(savedRow).join('')}</div></section>` : '') +
+      (elsewhere.length ? `<section class="section"><div class="sectionhead"><h2>${here.length ? 'Outros destinos' : 'Todos'}</h2><span class="pill">${elsewhere.length}</span></div><div class="card list">${elsewhere.map(savedRow).join('')}</div></section>` : '') +
+      (!pending.length ? `<div class="empty"><p>Nenhum lugar salvo. Importe um lugar do Google Maps colando o link.</p></div>` : '') +
+      (visited.length ? `<details class="section"><summary>Visitados (${visited.length})</summary><div class="card list">${visited.map(savedRow).join('')}</div></details>` : '') +
+      (t && t.status !== 'past' ? `<section class="section"><div class="sectionhead"><h2 class="break">Sugestões da viagem “${esc(t.title)}”</h2></div>${tripPlaces(t)}</section>` : '');
   }
 
   // ------------------------------------------------------------------ painéis
@@ -286,8 +115,7 @@ export function exploreUI(ctx) {
     const body = select('Viagem', 'trip', [['', 'Nenhuma (só explorar)'], ...ts.map(t => [t.id, `${t.title}${t.city ? ' · ' + t.city : ''}`])], D.tripId) +
       field('Cidade ou região', 'city', D.city, 'text', 'maxlength="80" autocomplete="off" placeholder="Ex.: Lisboa"') +
       `<div class="grid2">${field(optional('De'), 'start', D.start, 'date')}${field(optional('Até'), 'end', D.end, 'date')}</div>` +
-      `<p class="small muted">Ao escolher uma viagem, a cidade e as datas dela são usadas quando os campos estiverem vazios. Você pode trocar tudo a qualquer momento.</p>` +
-      (D.cityAlternatives?.length ? `<p class="small muted">Não era ${esc(D.cityInfo.name)}? Outras: ${D.cityAlternatives.map(a => esc(a.name)).join(', ')}.</p>` : '');
+      `<p class="small muted">Ao escolher uma viagem, a cidade e as datas dela são usadas quando os campos estiverem vazios. Você pode trocar tudo a qualquer momento.</p>`;
     modal('Destino e período', body, async f => {
       const tid = f.get('trip') || '', t = byId(tid);
       let city = String(f.get('city') || '').trim(), start = f.get('start') || '', end = f.get('end') || '';
@@ -296,35 +124,10 @@ export function exploreUI(ctx) {
       if (start && !isValidDate(start)) throw new Error('Data inicial inválida.');
       if (end && !isValidDate(end)) throw new Error('Data final inválida.');
       if (start && end && end < start) throw new Error('A data final é anterior à inicial.');
-      const changedCity = normText(city) !== normText(D.city);
-      Object.assign(D, { tripId: tid, city, start, end: end || (start ? start : ''), near: changedCity ? null : D.near });
+      Object.assign(D, { tripId: tid, city, start, end: end || (start ? start : '') });
       if (t) { S.activeId = t.id; ctx.saveActive?.(); }
-      if (changedCity) Object.assign(D, { cityInfo: null, cityAlternatives: null, know: null, news: null, q: '', cat: 'all', km: 0 });
       return 'Destino atualizado.';
     }, { after: render, submitLabel: 'Aplicar', kind: 'disccontext' });
-  }
-
-  function detail(r) {
-    const s = rank([r], rankCtx())[0];
-    const isSaved = findSaved(lib(), { extId: r.id, title: r.title, city: r.city });
-    const when = r.kind === 'event' ? (r.start ? `${fmtSpan(r.start, r.end)}${r.time ? ' · ' + r.time : ''}` : 'Data a confirmar') : '';
-    const price = r.price ? `${(r.price.cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: r.price.currency })}${r.price.unit === 'person' ? ' por pessoa' : r.price.unit === 'group' ? ' pelo grupo' : ''}${r.price.estimate ? ' (estimativa)' : ''}${r.price.source ? ' · fonte: ' + r.price.source : ''}${r.price.currency !== 'BRL' ? ' · moeda da fonte, sem conversão' : ''}` : 'Preço não informado pela fonte (não significa gratuito)';
-    const rows = [
-      ['pin', [DISC_CATS[r.cat][0], r.city].filter(Boolean).join(' · ')],
-      when && ['calendar', when],
-      s.distance !== null && ['locate', `${fmtDistance(s.distance)} em linha reta de ${origin()?.label || 'origem'} (não é o trajeto real)`],
-      r.address && ['map', r.address],
-      ['wallet', price],
-      ['info', `Fonte: ${r.source.name}${r.fetchedAt ? ' · consultado em ' + fmtFull(r.fetchedAt.slice(0, 10)) : ''}`],
-    ].filter(Boolean);
-    const body = (r.image ? `<figure class="discfig"><img src="${esc(r.image.url)}" alt="${esc(r.title)}">${credit(r.image)}</figure>` : '') +
-      (r.description ? `<p>${esc(r.description)}</p>` : '<p class="small muted">A fonte não traz descrição curta.</p>') +
-      (s.reasons.length ? `<div class="reasons">${s.reasons.map(x => `<span class="reason">${esc(x)}</span>`).join('')}</div>` : '') +
-      `<div class="detaillist">${rows.map(([i, t]) => `<div class="row">${ico(i)}<span class="small">${esc(t)}</span></div>`).join('')}</div>` +
-      `<div class="row wrap" style="margin-top:12px">${r.source.url ? `<a class="btn sm" href="${esc(r.source.url)}" target="_blank" rel="noopener noreferrer">${ico('external')} Abrir na fonte</a>` : ''}${r.links.tickets ? `<a class="btn sm" href="${esc(r.links.tickets)}" target="_blank" rel="noopener noreferrer">Ingressos</a>` : ''}${r.lat !== null ? `<a class="btn sm" href="https://www.google.com/maps/search/?api=1&query=${r.lat},${r.lng}" target="_blank" rel="noopener noreferrer">${ico('nav')} Como chegar</a>` : ''}${btn(ico('share') + ' Compartilhar', 'discShare', 'sm ghost', { id: r.id })}</div>` +
-      (r.source.provider === 'wikipedia' ? `<p class="small muted" style="margin-top:8px">Texto: <a href="${esc(r.source.url || 'https://pt.wikipedia.org/')}" target="_blank" rel="noopener noreferrer">Wikipedia</a> (colaboradores), <a href="https://creativecommons.org/licenses/by-sa/4.0/deed.pt_BR" target="_blank" rel="noopener noreferrer">CC BY-SA 4.0</a>.</p>` : '');
-    const extra = `${btn(isSaved ? ico('heart') + ' Salvo' : ico('heart') + ' Salvar', 'discSave', isSaved ? 'soft' : '', { id: r.id, keep: 1 })}${btn(ico('plus') + ' Ao roteiro', 'discRoteiro', 'primary', { id: r.id })}`;
-    modal(esc(r.title), body, async () => false, { submitLabel: '', cancelLabel: '', extra, kind: 'discdetail' });
   }
 
   /** Adicionar ao roteiro: viagem (ativa pré-selecionada), dia e horário; conflitos avisados; nada mais muda. */
@@ -349,7 +152,7 @@ export function exploreUI(ctx) {
       const brl = r.price && r.price.currency === 'BRL' && r.price.unit === 'person' ? r.price.cents / 100 : null;
       const item = normItem({
         id: uid(), title: r.title, cat: DISC_CATS[r.cat][2], time, place: r.address || (r.city ? `${r.title}, ${r.city}` : r.title), note: r.description,
-        lat: r.lat, lng: r.lng, cost: brl, infoUrl: r.source?.url || '', ticketUrl: r.links?.tickets || '',
+        lat: r.lat, lng: r.lng, cost: brl, infoUrl: r.source?.url || '', ticketUrl: r.links?.tickets || '', mapsUrl: r.mapsUrl || '',
         source: [r.source?.name, r.image ? `imagem: ${r.image.author}, ${r.image.license}` : ''].filter(Boolean).join(' · '),
         verifiedAt: (r.fetchedAt || '').slice(0, 10), origin: 'discovery', extId: (r.id || '').slice(0, 100).replace(/[^A-Za-z0-9_.:-]/g, '_'), status: 'planned',
       });
@@ -390,40 +193,23 @@ export function exploreUI(ctx) {
       const t = byId(f.get('trip'));
       if (!t) throw new Error('Viagem não encontrada.');
       if (t.places.some(p => normText(p.title) === normText(rec.title))) throw new Error(`“${rec.title}” já está em “${t.title}”.`);
-      const p = normItem({ id: uid(), title: rec.title, cat: DISC_CATS[rec.cat][2], place: rec.address || rec.city || '', note: rec.description, lat: rec.lat, lng: rec.lng, infoUrl: rec.sourceUrl || rec.source?.url || '', source: rec.sourceName || rec.source?.name || '', verifiedAt: (rec.fetchedAt || '').slice(0, 10), origin: 'discovery' }, { place: true });
+      const p = normItem({ id: uid(), title: rec.title, cat: DISC_CATS[rec.cat][2], place: rec.address || rec.city || '', note: rec.description || rec.note || '', lat: rec.lat, lng: rec.lng, infoUrl: rec.sourceUrl || rec.source?.url || '', mapsUrl: rec.link || '', source: rec.sourceName || rec.source?.name || '', verifiedAt: (rec.fetchedAt || '').slice(0, 10), origin: 'discovery' }, { place: true });
       await mutate(t.id, d => { d.places.push(p); });
       return `“${rec.title}” adicionado a “${t.title}”.`;
     }, { after: render, submitLabel: 'Adicionar', kind: 'disctotrip' });
-  }
-
-  /** Registro manual de evento (datas digitadas a partir da agenda ou de uma notícia). */
-  function eventSheet(prefill = {}) {
-    const D = st();
-    const body = field('Nome do evento', 'title', prefill.title || '', 'text', 'required maxlength="150" autocomplete="off"') +
-      `<div class="grid2">${field('Início', 'start', prefill.start || '', 'date')}${field(optional('Término'), 'end', prefill.end || '', 'date')}</div>` +
-      field(optional('Horário'), 'time', '', 'time') + field(optional('Local'), 'address', '', 'text', 'maxlength="200"') +
-      field(optional('Link oficial ou da notícia'), 'url', prefill.url || '', 'url', 'maxlength="2000" placeholder="https://"') +
-      select('Situação', 'status', [['', 'Confirmado pela fonte'], ['postponed', 'Adiado'], ['cancelled', 'Cancelado']], prefill.status || '') +
-      `<p class="small muted">Sem data? Deixe o início vazio: o evento fica como “Data a confirmar”. Nada é adivinhado.</p>`;
-    modal('Registrar evento', body, async f => {
-      const start = f.get('start') || '', end = f.get('end') || '';
-      if (end && !start) throw new Error('Informe o início do evento.');
-      if (start && end && end < start) throw new Error('O término é anterior ao início.');
-      const rec = normSaved({ kind: 'event', title: f.get('title'), cat: 'event', city: D.cityInfo?.name || D.city, start, end, time: f.get('time'), address: f.get('address'), status: f.get('status') || null, sourceUrl: f.get('url'), officialUrl: f.get('url'), sourceName: prefill.sourceName || '', fetchedAt: prefill.fetchedAt || '' });
-      const r = await saveLibrary(L => addSaved(L, rec));
-      return r.added ? 'Evento registrado.' : 'Este evento já estava registrado.';
-    }, { after: render, submitLabel: 'Registrar', kind: 'discevent' });
   }
 
   function savedSheet(p) {
     const when = p.kind === 'event' ? (p.start ? fmtSpan(p.start, p.end) + (p.time ? ' · ' + p.time : '') : 'Data a confirmar') : '';
     const body = (p.image ? `<figure class="discfig"><img src="${esc(p.image.url)}" alt="${esc(p.title)}">${credit(p.image)}</figure>` : '') +
       (p.description ? `<p>${esc(p.description)}</p>` : '') +
-      `<div class="detaillist">${[[ 'pin', [DISC_CATS[p.cat][0], p.city].filter(Boolean).join(' · ')], when && ['calendar', when], p.address && ['map', p.address], ['info', p.sourceName ? `Fonte: ${p.sourceName}${p.fetchedAt ? ' · consultado em ' + fmtFull(p.fetchedAt.slice(0, 10)) : ''}` : 'Registrado por você'], ['heart', `Salvo em ${fmtFull(p.savedAt.slice(0, 10))}`], p.visited && ['check', p.visitedAt ? `Visitado em ${fmtFull(p.visitedAt)}` : 'Visitado (data não informada)']].filter(Boolean).map(([i, t]) => `<div class="row">${ico(i)}<span class="small">${esc(t)}</span></div>`).join('')}</div>` +
-      `<div class="row wrap" style="margin-top:12px">${p.sourceUrl ? `<a class="btn sm" href="${esc(p.sourceUrl)}" target="_blank" rel="noopener noreferrer">${ico('external')} Abrir na fonte</a>` : ''}${p.lat !== null ? `<a class="btn sm" href="https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lng}" target="_blank" rel="noopener noreferrer">${ico('nav')} Como chegar</a>` : ''}${btn(p.visited ? 'Desmarcar visita' : ico('check') + ' Marcar como visitado', p.visited ? 'savedUnvisit' : 'savedVisit', 'sm', { id: p.id })}${btn('Adicionar à viagem', 'savedToTrip', 'sm', { id: p.id })}</div>`;
+      (p.description && /wikipedia/i.test(p.sourceName) ? `<p class="small muted">Texto: <a href="${esc(p.sourceUrl || 'https://pt.wikipedia.org/')}" target="_blank" rel="noopener noreferrer">Wikipedia</a> (colaboradores), <a href="https://creativecommons.org/licenses/by-sa/4.0/deed.pt_BR" target="_blank" rel="noopener noreferrer">CC BY-SA 4.0</a>.</p>` : '') +
+      (p.note && p.link ? `<p>${esc(p.note)}</p>` : '') +
+      `<div class="detaillist">${[[ 'pin', [DISC_CATS[p.cat][0], p.city ? p.city + (p.cityFrom === 'trip' ? ' (da viagem)' : '') : ''].filter(Boolean).join(' · ')], when && ['calendar', when], p.address && ['map', p.address], p.link ? ['info', `Importado do Google Maps · ${LINK_KIND_LABEL[p.linkKind] || 'link'}`] : ['info', p.sourceName ? `Fonte: ${p.sourceName}${p.fetchedAt ? ' · consultado em ' + fmtFull(p.fetchedAt.slice(0, 10)) : ''}` : 'Registrado por você'], p.link && ['locate', validCoords(p.lat, p.lng) ? `Localização ${p.coordsFrom === 'user' ? 'marcada por você' : p.coordsFrom === 'link' ? 'do link' : 'informada'}` : 'Localização não informada'], ['heart', `Salvo em ${fmtFull(p.savedAt.slice(0, 10))}`], p.visited && ['check', p.visitedAt ? `Visitado em ${fmtFull(p.visitedAt)}` : 'Visitado (data não informada)']].filter(Boolean).map(([i, t]) => `<div class="row">${ico(i)}<span class="small">${esc(t)}</span></div>`).join('')}</div>` +
+      `<div class="row wrap" style="margin-top:12px">${p.link ? `<a class="btn sm primary" href="${esc(p.link)}" target="_blank" rel="noopener noreferrer" data-maplink>${ico('external')} Abrir no Google Maps</a>` : ''}${(p.links || []).map((u, i) => `<a class="btn sm" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${ico('external')} Link adicional ${i + 1}</a>`).join('')}${p.link ? btn(ico('edit') + ' Completar informações', 'importEdit', 'sm', { id: p.id }) : ''}${p.sourceUrl ? `<a class="btn sm" href="${esc(p.sourceUrl)}" target="_blank" rel="noopener noreferrer">${ico('external')} Abrir na fonte</a>` : ''}${p.lat !== null ? `<a class="btn sm" href="https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lng}" target="_blank" rel="noopener noreferrer">${ico('nav')} Como chegar</a>` : ''}${btn(p.visited ? 'Desmarcar visita' : ico('check') + ' Marcar como visitado', p.visited ? 'savedUnvisit' : 'savedVisit', 'sm', { id: p.id })}${btn('Adicionar à viagem', 'savedToTrip', 'sm', { id: p.id })}</div>`;
     modal(esc(p.title), body, async () => false, { submitLabel: '', cancelLabel: '', kind: 'saveddetail', extra: `${btn('Remover', 'savedRemove', 'danger', { id: p.id })}${btn(ico('plus') + ' Ao roteiro', 'savedRoteiro', 'primary', { id: p.id })}` });
   }
-  const savedToResult = p => ({ ...makeResult({ provider: (p.extId || 'salvo:').split(':')[0] || 'salvo', sourceId: p.extId ? p.extId.split(':').slice(1).join(':') : p.id, sourceName: p.sourceName || 'Registro seu', sourceUrl: p.sourceUrl, kind: p.kind, title: p.title, cat: p.cat, description: p.description, city: p.city, address: p.address, lat: p.lat, lng: p.lng, start: p.start, end: p.end, time: p.time, status: p.status, ticketUrl: p.ticketUrl, fetchedAt: p.fetchedAt, image: p.image }), savedId: p.id });
+  const savedToResult = p => ({ ...makeResult({ provider: (p.extId || 'salvo:').split(':')[0] || 'salvo', sourceId: p.extId ? p.extId.split(':').slice(1).join(':') : p.id, sourceName: p.sourceName || 'Registro seu', sourceUrl: p.sourceUrl, kind: p.kind, title: p.title, cat: p.cat, description: p.description, city: p.city, address: p.address, lat: p.lat, lng: p.lng, start: p.start, end: p.end, time: p.time, status: p.status, ticketUrl: p.ticketUrl, fetchedAt: p.fetchedAt, image: p.image }), savedId: p.id, mapsUrl: p.link || '' });
 
   function visitSheet(p) {
     modal('Marcar como visitado', `<p class="small muted">“${esc(p.title)}” vai para os lugares visitados do Acervo. Nenhuma atividade de roteiro é criada.</p>` + field(optional('Data da visita'), 'date', '', 'date') + `<p class="small muted">Não lembra a data? Deixe em branco: fica como “data não informada”.</p>`, async f => {
@@ -433,7 +219,7 @@ export function exploreUI(ctx) {
   }
   function manualVisitSheet() {
     const D = st();
-    const body = field('Lugar', 'title', '', 'text', 'required maxlength="150" autocomplete="off"') + field(optional('Cidade'), 'city', D.cityInfo?.name || D.city || '', 'text', 'maxlength="80"') +
+    const body = field('Lugar', 'title', '', 'text', 'required maxlength="150" autocomplete="off"') + field(optional('Cidade'), 'city', D.city || '', 'text', 'maxlength="80"') +
       select('Categoria', 'cat', Object.entries(DISC_CATS).map(([k, v]) => [k, v[0]]), 'culture') + field(optional('Data da visita'), 'date', '', 'date') + area(optional('Anotação'), 'note', '');
     modal('Registrar visita antiga', body, async f => {
       const date = f.get('date') || '';
@@ -443,76 +229,215 @@ export function exploreUI(ctx) {
     }, { after: render, submitLabel: 'Registrar', kind: 'discmanual' });
   }
 
-  // ---------------- localização (somente após ação explícita)
-  function nearSheet() {
-    const t = byId(st().tripId) || ctx.trip();
-    const withXY = t ? [...Object.values(t.days).flat(), ...t.unscheduled, ...t.places].filter(e => Number.isFinite(e.lat)) : [];
-    const body = `<p>Para mostrar lugares perto de você, o ATLAS pede sua localização ao navegador <b>uma única vez</b>.</p><ul class="small"><li>As coordenadas são arredondadas (cerca de 100 m) e enviadas à <b>Wikipedia</b> só para buscar páginas de lugares num raio de 3 km.</li><li>Nada é enviado a outros serviços nem guardado no aparelho; não há acompanhamento em segundo plano.</li><li>Distâncias são em linha reta, não o trajeto real.</li></ul>` +
-      (withXY.length ? select('Ou partir de um local do roteiro', 'from', [['', 'Minha localização'], ...withXY.slice(0, 60).map(e => [e.id, e.title])], '') : '');
-    modal('Lugares próximos', body, async f => {
-      const from = f.get('from');
-      if (from) { const e = withXY.find(x => x.id === from); setNear({ lat: e.lat, lng: e.lng, label: e.title }); return false; }
-      await store.setMeta('geoExplained', true).catch(() => {});
-      const pos = await new Promise((res, rej) => {
-        if (!navigator.geolocation) { rej(new Error('Este navegador não oferece localização.')); return; }
-        navigator.geolocation.getCurrentPosition(res, rej, { enableHighAccuracy: false, timeout: 15000, maximumAge: 300000 });
-      }).catch(e => { throw new Error(e?.code === 1 ? 'Localização negada. Você pode escolher a cidade ou um local do roteiro.' : 'Não foi possível obter a localização agora.'); });
-      const round = v => Math.round(v * 1000) / 1000;
-      setNear({ lat: round(pos.coords.latitude), lng: round(pos.coords.longitude), label: 'Sua localização' });
+  // ---------------- importar lugar por link do Google Maps (0.6.0, Fase 1)
+  // Fluxo mínimo: colar → nome → salvar. Nada é consultado: o link só abre por toque do usuário. O rascunho fica no
+  // próprio aparelho, no IndexedDB do banco em uso (store meta, fora do backup e isolado entre produção e homologação),
+  // enquanto o usuário vai ao Google Maps conferir o nome; nunca na URL nem no localStorage.
+  const DRAFT_KEY = 'importDraft', DRAFT_TTL = 24 * 3600e3;
+  const DRAFT_FIELDS = ['shared', 'title', 'address', 'city', 'cat', 'note', 'lat', 'lng', 'coordsFrom', 'cityFrom', 'trip'];
+  const readDraft = async () => { const d = await store.getMeta(DRAFT_KEY).catch(() => null); return d && d.v === 1 && Date.now() - d.at < DRAFT_TTL ? d : null; };
+  const clearDraft = () => { store.setMeta(DRAFT_KEY, null).catch(() => {}); };
+  function saveDraft(form) {
+    if (!form || form.dataset.kind !== 'placeimport' || form.dataset.done || !document.getElementById('modal').open) return;
+    const d = { v: 1, at: Date.now(), mode: form.dataset.mode, id: form.dataset.id || '', auto: form.elements.title.dataset.auto || '' };
+    for (const k of DRAFT_FIELDS) d[k] = String(form.elements[k]?.value ?? '').slice(0, MAX_SHARED);
+    store.setMeta(DRAFT_KEY, d).catch(() => { /* sem armazenamento: segue sem rascunho */ });
+  }
+  const FROM = { link: 'do link', search: 'termo pesquisado no link — confirme', text: 'do texto colado — confirme' };
+  const SHARED_ERR = {
+    nolink: 'Não encontramos um link do Google Maps. Cole o link (ex.: https://maps.app.goo.gl/…) ou use “Registrar visita antiga”.',
+    notmaps: 'Este link não é do Google Maps. Por segurança, só links do Google Maps são aceitos.',
+    long: `Texto longo demais (máximo de ${MAX_SHARED.toLocaleString('pt-BR')} caracteres).`,
+  };
+  const contextTrip = id => { const t = byId(id); if (t) return t; const a = ctx.trip(); return a && a.status !== 'past' ? a : null; };
+  const where = x => (x.where === 'saved' ? 'nos seus lugares salvos' : `${x.where === 'roteiro' ? 'no roteiro' : 'nas sugestões'} de “${esc(byId(x.tripId)?.title || '')}”`);
+
+  /** Painel "Importar lugar". opts: { tripId, edit: registro salvo, draft } */
+  function importSheet({ tripId = '', edit = null, draft = null } = {}) {
+    const d = draft || {};
+    const t0 = draft ? byId(d.trip) || null : contextTrip(tripId);
+    const city0 = edit ? edit.city : d.city ?? (t0?.city || '');
+    const cityFrom0 = edit ? edit.cityFrom : d.cityFrom ?? (t0?.city ? 'trip' : '');
+    const lat0 = edit ? edit.lat : d.lat, lng0 = edit ? edit.lng : d.lng;
+    const canPaste = !!navigator.clipboard?.readText;
+    const body = (edit ? `<div class="card soft impcard"><div class="eyebrow">Link original</div><p class="small break" style="margin:4px 0">${esc(edit.link)}</p><a class="btn sm" href="${esc(edit.link)}" target="_blank" rel="noopener noreferrer" data-maplink>${ico('external')} Abrir no Google Maps</a></div>` : '') +
+      `<label>${edit ? optional('Acrescentar outro link do Google Maps') : 'Link do Google Maps'}<textarea name="shared" rows="2" maxlength="${MAX_SHARED}" placeholder="Cole aqui o link (ex.: https://maps.app.goo.gl/…)" autocomplete="off" autocapitalize="off" spellcheck="false">${esc(d.shared || '')}</textarea></label>` +
+      (canPaste ? `<div class="row wrap">${btn(ico('download') + ' Colar', 'importPaste', 'sm')}</div>` : '') +
+      `<div id="implink" aria-live="polite"></div>` +
+      `<label>Nome do lugar<input name="title" required maxlength="150" autocomplete="off" enterkeyhint="done" value="${esc(edit ? edit.title : d.title || '')}"></label><p id="impnamefrom" class="small muted"></p>` +
+      `<div id="impdup" aria-live="polite"></div>` +
+      `<details class="impmore"${edit ? ' open' : ''}><summary>Mais detalhes (opcional)</summary>` +
+      field(optional('Endereço'), 'address', edit ? edit.address : d.address || '', 'text', 'maxlength="200" autocomplete="off"') +
+      field(optional('Cidade'), 'city', city0, 'text', 'maxlength="80" autocomplete="off"') + `<p id="impcityfrom" class="small muted"></p>` +
+      select('Categoria', 'cat', Object.entries(DISC_CATS).map(([k, v]) => [k, v[0]]), edit ? edit.cat : d.cat || 'other') +
+      area(optional('Nota'), 'note', edit ? edit.note : d.note || '') +
+      `<div class="imploc"><div class="eyebrow">Localização (opcional)</div><div id="imploc" aria-live="polite"></div><div id="impmap" class="impmap hidden" role="application" aria-label="Mapa: toque para marcar o lugar"></div></div>` +
+      (edit ? '' : select('Viagem de contexto', 'trip', [['', 'Nenhuma'], ...trips().map(t => [t.id, `${t.title}${t.city ? ' · ' + t.city : ''}`])], t0?.id || '')) +
+      `</details>` +
+      `<input type="hidden" name="lat" value="${esc(lat0 ?? '')}"><input type="hidden" name="lng" value="${esc(lng0 ?? '')}">` +
+      `<input type="hidden" name="coordsFrom" value="${esc(edit ? edit.coordsFrom : d.coordsFrom || '')}"><input type="hidden" name="cityFrom" value="${esc(cityFrom0 || '')}">` +
+      `<p class="small muted">O ATLAS não abre nem consulta o link sozinho: nada é enviado a nenhum serviço. Só o nome é obrigatório.</p>`;
+    modal(edit ? 'Completar informações' : 'Importar lugar', body, f => submitImport(f), { submitLabel: edit ? 'Salvar alterações' : 'Salvar em Salvos', kind: 'placeimport', keepOpen: true });
+    const form = document.getElementById('modalform');
+    Object.assign(form.dataset, { mode: edit ? 'edit' : 'new', id: edit?.id || '' });
+    form.elements.title.dataset.auto = d.auto || '';
+    if (!edit && !d.shared) form.elements.shared.focus();
+    form.addEventListener('input', e => {
+      if (e.target.name === 'title' || e.target.name === 'address') e.target.dataset.auto = '';
+      if (e.target.name === 'city') form.elements.cityFrom.value = e.target.value.trim() ? 'user' : '';
+      form.dataset.confirmed = '';
+      document.getElementById('impdup').innerHTML = '';
+      updateImport(form, e.target.name === 'shared');
+      saveDraft(form);
+    });
+    form.addEventListener('change', e => {
+      if (e.target.name === 'trip') {
+        const t = byId(e.target.value);
+        if (!form.elements.city.value.trim() || form.elements.cityFrom.value === 'trip') { form.elements.city.value = t?.city || ''; form.elements.cityFrom.value = t?.city ? 'trip' : ''; }
+        updateImport(form, false);
+      }
+      saveDraft(form);
+    });
+    form.addEventListener('click', e => { if (e.target.closest('[data-maplink]')) saveDraft(form); });
+    updateImport(form, !!d.shared && d.auto === '1');
+    if (draft) form.dataset.restored = '1';
+  }
+
+  /** Releitura do link: reconhecimento, pré-preenchimento com origem, duplicata exata e estado da localização. */
+  function updateImport(form, fromShared) {
+    const box = document.getElementById('implink'), edit = form.dataset.mode === 'edit';
+    const raw = form.elements.shared.value;
+    const res = raw.trim() ? parseShared(raw) : null;
+    form._parsed = res?.ok ? res : null;
+    const title = form.elements.title, addr = form.elements.address;
+    if (!res) box.innerHTML = '';
+    else if (!res.ok) box.innerHTML = `<div class="alert warn" role="alert">${ico('info')}<span class="grow">${esc(SHARED_ERR[res.error] || SHARED_ERR.nolink)}</span></div>`;
+    else {
+      const i = res.info;
+      const got = [res.name && `nome (${FROM[res.nameFrom]})`, validCoords(i.lat, i.lng) && 'localização do lugar', res.address && 'endereço (do texto colado)'].filter(Boolean);
+      box.innerHTML = `<div class="card soft impcard"><div class="row between wrap"><b>${esc(LINK_KIND_LABEL[i.kind])}</b><a class="btn sm" href="${esc(i.link)}" target="_blank" rel="noopener noreferrer" data-maplink>${ico('external')} Abrir no Google Maps</a></div>` +
+        `<p class="small muted break" style="margin:6px 0 0">${esc(i.link)}</p>` +
+        `<p class="small" style="margin:6px 0 0">${got.length ? 'Reconhecido: ' + esc(got.join(', ')) + '.' : 'O link não traz nome nem localização. Informe o nome (você pode abrir o link para conferir).'}</p>` +
+        (i.warning ? `<p class="small neg" style="margin:4px 0 0">${esc(i.warning)}</p>` : '') + `</div>`;
+      if (fromShared && !edit) {
+        if (!title.value.trim() || title.dataset.auto === '1') { title.value = res.name || ''; title.dataset.auto = res.name ? '1' : ''; title.dataset.from = res.nameFrom || ''; }
+        if (!addr.value.trim() || addr.dataset.auto === '1') { addr.value = res.address || ''; addr.dataset.auto = res.address ? '1' : ''; }
+      }
+      if (form.elements.coordsFrom.value !== 'user' && !(edit && form.elements.lat.value)) {
+        const ok = validCoords(i.lat, i.lng);
+        form.elements.lat.value = ok ? i.lat : ''; form.elements.lng.value = ok ? i.lng : ''; form.elements.coordsFrom.value = ok ? 'link' : '';
+      }
+    }
+    if (!res?.ok && form.elements.coordsFrom.value === 'link' && !edit) { form.elements.lat.value = form.elements.lng.value = form.elements.coordsFrom.value = ''; }
+    document.getElementById('impnamefrom').textContent = title.dataset.auto === '1' && title.value ? `Origem do nome: ${FROM[title.dataset.from] || 'reconhecido'}.` : '';
+    document.getElementById('impcityfrom').textContent = form.elements.cityFrom.value === 'trip' && form.elements.city.value ? 'Cidade da viagem (contexto). Não define a localização do lugar.' : '';
+    renderLoc(form);
+    // Duplicata exata: bloqueia já ao colar (o mesmo link nunca entra duas vezes).
+    const dupBox = document.getElementById('impdup'), sb = form.querySelector('[type=submit]');
+    const ex = form._parsed ? findImportDuplicates(lib(), form._parsed.info, { trip: contextTrip(form.elements.trip?.value || ''), excludeId: form.dataset.id }).exact : [];
+    form.dataset.exact = ex.length ? '1' : '';
+    if (ex.length) dupBox.innerHTML = exactBox(ex);
+    else if (dupBox.querySelector('.impexact')) dupBox.innerHTML = '';
+    if (sb) sb.disabled = !!ex.length;
+  }
+  function exactBox(ex) {
+    const x = ex[0];
+    return `<div class="alert warn impexact" role="alert">${ico('info')}<div class="grow"><b>Este link já está ${where({ ...x, tripId: x.where === 'saved' ? '' : contextTrip(document.getElementById('modalform').elements.trip?.value || '')?.id })}</b>` +
+      `<p class="small">“${esc(x.item.title)}”. Para não duplicar, ele não será salvo de novo.</p>` +
+      (x.where === 'saved' ? `<div class="row wrap">${btn('Abrir o existente', 'importOpen', 'sm', { id: x.item.id })}${btn('Completar o existente', 'importComplete', 'sm primary', { id: x.item.id })}</div>` : '') + `</div></div>`;
+  }
+  function renderLoc(form) {
+    const lat = Number(form.elements.lat.value), lng = Number(form.elements.lng.value), has = form.elements.lat.value !== '' && validCoords(lat, lng);
+    const from = form.elements.coordsFrom.value;
+    document.getElementById('imploc').innerHTML = has
+      ? `<p class="small" style="margin:4px 0">${from === 'user' ? 'Marcada por você' : from === 'link' ? 'Do link (o lugar indicado no próprio link)' : 'Informada'}: ${lat.toFixed(5)}, ${lng.toFixed(5)}</p><div class="row wrap">${btn('Ajustar no mapa', 'importPickMap', 'sm')}${btn('Remover localização', 'importClearLoc', 'sm')}</div>`
+      : `<p class="small muted" style="margin:4px 0">Não informada. O lugar fica na lista e abre no Google Maps; só aparece no mapa do ATLAS se você marcar.</p><div class="row wrap">${btn(ico('pin') + ' Marcar no mapa', 'importPickMap', 'sm')}</div>`;
+  }
+  /** Marcar no mapa: toque define as coordenadas (origem "marcada por você"). O centro inicial é só visualização. */
+  function pickOnMap() {
+    const form = document.getElementById('modalform'), el = document.getElementById('impmap');
+    if (!form || !el) return;
+    if (!globalThis.L) { say('Mapa indisponível neste navegador.', { error: true }); return; }
+    el.classList.remove('hidden');
+    if (form._map) { form._map.invalidateSize(); return; }
+    const L = globalThis.L;
+    const t = contextTrip(form.elements.trip?.value || '');
+    const pts = t ? [...Object.values(t.days).flat(), ...t.unscheduled, ...t.places].filter(e => validCoords(e.lat, e.lng)).map(e => [e.lat, e.lng]) : [];
+    const cur = form.elements.lat.value !== '' ? [Number(form.elements.lat.value), Number(form.elements.lng.value)] : null;
+    const map = L.map(el, { zoomAnimation: false });
+    if (cur) map.setView(cur, 16, { animate: false });
+    else if (pts.length > 1) map.fitBounds(pts, { padding: [30, 30], animate: false });
+    else if (pts.length) map.setView(pts[0], 14, { animate: false });
+    else map.setView([10, -20], 2, { animate: false });
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors', referrerPolicy: 'origin' }).addTo(map);
+    let mk = cur ? L.marker(cur).addTo(map) : null;
+    map.on('click', e => {
+      const lat = Math.round(e.latlng.lat * 1e6) / 1e6, lng = Math.round(L.Util.wrapNum(e.latlng.lng, [-180, 180], true) * 1e6) / 1e6;
+      if (!validCoords(lat, lng)) return;
+      form.elements.lat.value = lat; form.elements.lng.value = lng; form.elements.coordsFrom.value = 'user';
+      if (mk && map.hasLayer(mk)) mk.setLatLng([lat, lng]); else mk = L.marker([lat, lng]).addTo(map);
+      renderLoc(form);
+      saveDraft(form);
+    });
+    form._map = map;
+    setTimeout(() => map.invalidateSize(), 50);
+  }
+  const formRec = f => {
+    const lat = f.get('lat') === '' ? null : Number(f.get('lat')), lng = f.get('lng') === '' ? null : Number(f.get('lng'));
+    const xy = validCoords(lat, lng);
+    return { title: String(f.get('title') || '').trim(), address: f.get('address'), city: String(f.get('city') || '').trim(), cityFrom: f.get('cityFrom'), cat: f.get('cat'), note: f.get('note'), lat: xy ? lat : null, lng: xy ? lng : null, coordsFrom: xy ? f.get('coordsFrom') : '' };
+  };
+  async function submitImport(f) {
+    const form = document.getElementById('modalform'), edit = form.dataset.mode === 'edit';
+    const res = form._parsed, rec = formRec(f);
+    if (!rec.title) throw new Error('Informe o nome do lugar.');
+    if (edit) {
+      const id = form.dataset.id;
+      if (String(f.get('shared') || '').trim() && !res) throw new Error('O link acrescentado não é um link válido do Google Maps.');
+      if (res && findImportDuplicates(lib(), res.info, { excludeId: id }).exact.length) throw new Error('Este link já está em outro lugar salvo.');
+      const item = await saveLibrary(L => updateSaved(L, id, { ...rec, extId: lib().places.find(p => p.id === id)?.extId || res?.info.extId || '', addLinks: res ? [res.info.link] : [] }));
+      finishImport(form);
+      setTimeout(() => { savedSheet(lib().places.find(p => p.id === item.id) || item); render(); }, 0);
+      return 'Informações atualizadas. O link original foi preservado.';
+    }
+    if (!res) throw new Error(raw(f) ? SHARED_ERR[parseShared(raw(f)).error] || SHARED_ERR.nolink : 'Cole o link do Google Maps.');
+    const t = contextTrip(f.get('trip') || '');
+    const dups = findImportDuplicates(lib(), { ...res.info, name: rec.title, lat: rec.lat, lng: rec.lng }, { trip: t, city: rec.city });
+    if (dups.exact.length) { document.getElementById('impdup').innerHTML = exactBox(dups.exact); throw new Error('Este link já está nos seus lugares. Nada foi salvo.'); }
+    const sig = [res.info.key, titleKey(rec.title), titleKey(rec.city)].join('|');
+    if (dups.possible.length && form.dataset.confirmed !== sig) {
+      form.dataset.sig = sig;
+      document.getElementById('impdup').innerHTML = `<div class="alert warn impposs" role="alert">${ico('info')}<div class="grow"><b>Talvez já esteja salvo</b><p class="small">Links diferentes podem ser do mesmo lugar. Nada será mesclado sem você decidir.</p>` +
+        dups.possible.slice(0, 4).map(x => `<div class="row wrap between impcand"><span class="small grow">“${esc(x.item.title)}”${x.item.city || x.city ? ' · ' + esc(x.item.city || x.city) : ''} — ${where({ ...x, tripId: t?.id })}</span>${x.where === 'saved' ? btn('É o mesmo: abrir', 'importSame', 'sm', { id: x.item.id }) : ''}</div>`).join('') +
+        `<div class="row wrap" style="margin-top:6px">${btn('São lugares diferentes: salvar como novo', 'importNew', 'sm primary')}</div></div></div>`;
+      document.querySelector('#impdup .impposs')?.scrollIntoView({ block: 'nearest' });
       return false;
-    }, { after: render, submitLabel: 'Usar localização', kind: 'discnear', extra: btn('Usar a cidade', 'discNearCity', '') });
+    }
+    const item = await saveLibrary(L => addImported(L, { ...rec, link: res.info.link, extId: res.info.extId }));
+    finishImport(form);
+    setTimeout(() => { savedSheet(item); render(); }, 0);
+    return `“${item.title}” salvo em Salvos.`;
   }
-  function setNear(p) {
-    const D = st();
-    Object.assign(D, { near: p, area: 'know', sort: 'distance', know: null, q: '', cat: 'all', km: 0 });
-    if (S.view !== 'explore') ctx.goExplore?.();
-    queueMicrotask(() => guard(() => loadKnow()));
+  const raw = f => String(f.get('shared') || '').trim();
+  function finishImport(form) { form.dataset.done = '1'; clearDraft(); }
+
+  /** Rascunho pendente (o app foi fechado/recarregado com o painel aberto, ex.: ao conferir o nome no Google Maps). */
+  async function resumeImport() {
+    const d = await readDraft();
+    if (!d || document.getElementById('modal').open) return false;
+    const edit = d.mode === 'edit' ? lib().places.find(p => p.id === d.id) : null;
+    if (d.mode === 'edit' && !edit) { clearDraft(); return false; }
+    importSheet({ draft: d, edit });
+    if (edit) { const form = document.getElementById('modalform'); for (const k of DRAFT_FIELDS) if (form.elements[k] && d[k] !== undefined) form.elements[k].value = d[k]; updateImport(form, false); }
+    return true;
   }
+  document.getElementById('modal')?.addEventListener('close', () => { const f = document.getElementById('modalform'); if (f?.dataset.kind === 'placeimport' && !f.dataset.done) clearDraft(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveDraft(document.getElementById('modalform')); });
 
   // ------------------------------------------------------------------ ações
-  async function toggleSave(id, keep) {
-    const r = findResult(id);
-    if (!r) return;
-    const cur = findSaved(lib(), { extId: r.id, title: r.title, city: r.city });
-    if (cur) {
-      const removed = await saveLibrary(L => removeSaved(L, cur.id));
-      say(`“${r.title}” removido dos salvos.`, { undo: () => guard(async () => { await saveLibrary(L => { L.places.unshift(removed); }); render(); }) });
-    } else {
-      await saveLibrary(L => addSaved(L, fromResult(r)));
-      say(`“${r.title}” salvo.`);
-    }
-    if (keep) detail(r); else render();
-  }
-  async function share(id) {
-    const r = findResult(id) || lib().places.find(p => p.id === id);
-    const u = r?.source?.url || r?.sourceUrl;
-    if (!r || !u) return;
-    if (navigator.share) { try { await navigator.share({ title: r.title, url: u }); } catch { /* cancelado */ } return; }
-    try { await navigator.clipboard.writeText(u); say('Link copiado.'); } catch { say('Não foi possível compartilhar neste navegador.', { error: true }); }
-  }
-
   const actions = {
-    discArea: d => { st().area = d.v; render(); },
+    discArea: d => { st().area = d.v === 'saved' ? 'saved' : 'home'; render(); },
     discContext: () => contextSheet(),
-    discLoad: d => loadKnow({ force: !!d.force }),
-    discNews: d => loadNews({ force: !!d.force }),
-    discAllNews: () => { st().allNews = !st().allNews; render(); },
-    discCat: d => { st().cat = d.v; render(); },
-    discView: d => { st().view = d.v; render(); },
-    discClearQ: () => { st().q = ''; return loadKnow(); },
-    discOpen: d => { const r = findResult(d.id); if (r) detail(r); },
-    discSave: d => toggleSave(d.id, !!d.keep),
-    discShare: d => share(d.id),
-    discRoteiro: d => { const r = findResult(d.id); if (r) roteiroSheet(r); },
-    discNear: () => nearSheet(),
-    discNearCity: () => { document.getElementById('modal').close(); const D = st(); D.near = null; D.know = null; D.sort = 'relevance'; render(); },
-    discNearOff: () => { const D = st(); D.near = null; D.know = null; D.sort = 'relevance'; render(); },
-    discEvent: d => {
-      const n = d.from ? findResult(d.from) : null;
-      if (!n) return eventSheet();
-      const t = newsTiming(n, period());
-      eventSheet({ title: n.title.replace(/\s[-|–]\s[^-|–]{2,40}$/, ''), start: t.range?.start || '', end: t.range?.end || '', url: n.source.url, status: t.status || '', sourceName: n.source.name, fetchedAt: n.fetchedAt });
-    },
     savedOpen: d => { const p = lib().places.find(x => x.id === d.id); if (p) savedSheet(p); },
     savedVisit: d => { const p = lib().places.find(x => x.id === d.id); if (p) visitSheet(p); },
     savedUnvisit: async d => { await saveLibrary(L => unmarkVisited(L, d.id)); document.getElementById('modal').close(); render(); say('Visita desmarcada.'); },
@@ -525,26 +450,49 @@ export function exploreUI(ctx) {
     savedToTrip: d => { const p = lib().places.find(x => x.id === d.id); if (p) toTripSheet(p); },
     savedRoteiro: d => { const p = lib().places.find(x => x.id === d.id); if (p) roteiroSheet(savedToResult(p), { savedId: p.id }); },
     savedManual: () => manualVisitSheet(),
+    importPlace: d => { clearDraft(); importSheet({ tripId: d.trip || '' }); },
+    importEdit: d => { const p = lib().places.find(x => x.id === d.id); if (p) { clearDraft(); importSheet({ edit: p }); } },
+    importPaste: async () => {
+      const form = document.getElementById('modalform');
+      let text = '';
+      try { text = await navigator.clipboard.readText(); } catch { say('Não foi possível ler a área de transferência. Cole no campo do link.', { error: true }); return; }
+      if (!form || form.dataset.kind !== 'placeimport') return;
+      form.elements.shared.value = String(text || '').slice(0, MAX_SHARED);
+      form.elements.shared.dispatchEvent(new Event('input', { bubbles: true }));
+    },
+    importPickMap: () => pickOnMap(),
+    importClearLoc: () => { const form = document.getElementById('modalform'); form.elements.lat.value = form.elements.lng.value = form.elements.coordsFrom.value = ''; form._map?.eachLayer(l => { if (l.setLatLng) l.remove(); }); renderLoc(form); saveDraft(form); },
+    importOpen: d => { const p = lib().places.find(x => x.id === d.id); if (!p) return; finishImport(document.getElementById('modalform')); savedSheet(p); },
+    importComplete: async d => {
+      const form = document.getElementById('modalform'), res = form._parsed;
+      const rec = formRec(new FormData(form));
+      const p = await saveLibrary(L => completeSaved(L, d.id, { ...rec, title: '', link: res?.info.link || '', extId: res?.info.extId || '' }));
+      finishImport(form);
+      savedSheet(p);
+      render();
+      say('Informações completadas. Nada do que já existia foi alterado.');
+    },
+    importSame: async d => {
+      const form = document.getElementById('modalform'), res = form._parsed, p = lib().places.find(x => x.id === d.id);
+      if (!p) return;
+      finishImport(form);
+      if (res && confirm(`Guardar este link também em “${p.title}”? Nada mais muda.`)) {
+        await saveLibrary(L => completeSaved(L, p.id, { link: res.info.link }));
+        say('Link guardado no lugar existente.');
+      }
+      savedSheet(lib().places.find(x => x.id === d.id));
+      render();
+    },
+    importNew: () => { const form = document.getElementById('modalform'); form.dataset.confirmed = form.dataset.sig || ''; form.requestSubmit(); },
     openSaved: () => { ensureContext(); st().area = 'saved'; if (S.view === 'explore') render(); else ctx.goExplore(); },
   };
-  function onField(e) {
-    const on = e.target.dataset?.on;
-    if (on === 'discsort') { st().sort = e.target.value; render(); return true; }
-    if (on === 'disckm') { st().km = Number(e.target.value) || 0; render(); return true; }
-    return false;
-  }
+  function onField() { return false; }
   function onSubmit(e) {
-    const f = e.target.dataset?.form;
-    if (f === 'discsearch') { e.preventDefault(); st().q = String(new FormData(e.target).get('q') || '').trim().slice(0, 80); st().cat = 'all'; guard(() => loadKnow()); return true; }
-    if (f === 'disccity') {
-      e.preventDefault();
-      const city = String(new FormData(e.target).get('city') || '').trim();
-      if (!city) return true;
-      Object.assign(st(), { city, cityInfo: null, know: null, news: null, near: null, q: '', cat: 'all' });
-      guard(() => loadKnow());
-      return true;
-    }
-    return false;
+    if (e.target.dataset?.form !== 'disccity') return false;
+    e.preventDefault();
+    const city = String(new FormData(e.target).get('city') || '').trim().slice(0, 80);
+    if (city) { Object.assign(st(), { city, area: 'home' }); render(); }
+    return true;
   }
   /** Imagem externa que falhar → elemento neutro (sem inserir outra imagem). */
   function onImgError(e) {
@@ -553,7 +501,5 @@ export function exploreUI(ctx) {
     const box = img.closest('.discimg');
     if (box) { box.classList.add('neutral'); box.innerHTML = ico(DISC_CATS[img.dataset.cat]?.[1] || 'pin'); } else img.closest('.discfig')?.remove();
   }
-  /** Ponto de entrada do modo viagem ("Lugares próximos"). */
-  function openNear() { ensureContext(); st().area = 'know'; nearSheet(); }
-  return { view, actions, onField, onSubmit, onImgError, afterRender, openNear, state: st, saveLibrary };
+  return { view, actions, onField, onSubmit, onImgError, afterRender, state: st, saveLibrary, resumeImport };
 }

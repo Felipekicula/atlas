@@ -9,7 +9,6 @@ import { travelUI } from './travel-ui.js';
 import { archiveUI, defaultArchState } from './archive-ui.js';
 import { travelDay, timeConflicts } from './journey.js';
 import { exploreUI, defaultDiscState } from './explore-ui.js';
-import { browserDiscovery } from './discovery/index.js';
 import { normLibrary } from './library.js';
 import * as store from './store.js';
 import { $, ico, btn, data, toast, modal, field, moneyField, area, select, optional, more, compressImage, setModalHooks, requestCloseModal, confirmDiscard, installSheetDrag, conflictAlert } from './ui.js';
@@ -140,10 +139,9 @@ const inTrip = v => TRIP_VIEWS.has(v) || v === 'travel';
 const CREDITS = [
   ['Mapas', '© colaboradores do OpenStreetMap — dados sob a licença ODbL', 'https://www.openstreetmap.org/copyright'],
   ['Biblioteca de mapas', 'Leaflet 1.9.4 — licença BSD-2-Clause', 'https://leafletjs.com/'],
-  ['Atrações', 'Textos da Wikipedia em português (colaboradores) — CC BY-SA 4.0', 'https://creativecommons.org/licenses/by-sa/4.0/deed.pt_BR'],
-  ['Imagens', 'Wikimedia Commons — autor e licença indicados em cada imagem', 'https://commons.wikimedia.org/'],
-  ['Notícias (experimental)', 'GDELT Project — índice de notícias; o texto fica no site de origem', 'https://www.gdeltproject.org/'],
-  ['Sugestões e regras', 'Ordenação e classificação calculadas no aparelho por regras fixas (não é inteligência artificial)', ''],
+  ['Lugares salvos em versões anteriores', 'Textos da Wikipedia em português (colaboradores) — CC BY-SA 4.0', 'https://creativecommons.org/licenses/by-sa/4.0/deed.pt_BR'],
+  ['Imagens desses lugares', 'Wikimedia Commons — autor e licença indicados em cada imagem', 'https://commons.wikimedia.org/'],
+  ['Atalhos do Explorar', 'Abrem o Google Maps ou o navegador; o ATLAS não consulta esses serviços', ''],
 ];
 const VIEW_TITLE = Object.fromEntries([...MAIN_TABS, ...TRIP_TABS, ['settings', 'Configurações'], ['travel', 'Modo viagem']].map(t => [t[0], t[1]]));
 // Identidade definitiva (D-V2-41): ilustração do gato, a mesma dos ícones do PWA (sem redesenho).
@@ -460,6 +458,7 @@ function overview(x) {
     : `<div class="row wrap" style="margin-bottom:12px">${btn(ico('nav') + ' Abrir modo viagem', 'openTravel', 'sm ghost', { id: x.id })}</div>`;
   return tripTop(x) + travelCard +
     `<div class="quickgrid">${quick('plus', 'Atividade', 'addEvent')}${quick('wallet', 'Registrar gasto', 'newExpense')}${quick('camera', 'Memória', 'newMemory')}</div>` +
+    `<div class="row wrap" style="margin-top:10px">${btn(ico('pin') + ' Importar lugar do Google Maps', 'importPlace', 'sm', { trip: x.id })}</div>` +
     (n ? `<div class="section">${nextCard(x, n)}</div>` : '') +
     `<section class="section"><div class="sectionhead"><h2>Roteiro</h2>${btn('Abrir ' + ico('chev'), 'go', 'sm ghost', { v: 'itinerary' })}</div><div class="card"><div class="row between"><div><div class="stat">${all.length}</div><div class="small muted">${all.length === 1 ? 'atividade' : 'atividades'} · ${plural(done, 'concluída', 'concluídas')}</div></div>${btn(ico('map') + ' Mapa', 'go', 'sm soft', { v: 'map' })}</div>${note ? `<p class="small muted" style="margin-top:8px">${esc(note)}</p>` : ''}</div></section>` +
     `<section class="section"><div class="sectionhead"><h2>Finanças</h2>${btn('Abrir ' + ico('chev'), 'go', 'sm ghost', { v: 'expenses' })}</div>${f.budget === null ? `<div class="card"><div class="eyebrow">Orçamento do grupo</div><h3 style="margin:6px 0 2px">A definir</h3><p class="small muted">${f.paid ? formatCents(f.paid) + ' pagos até agora.' : 'Nenhum gasto registrado.'}</p><div class="row wrap" style="margin-top:12px">${btn('Definir orçamento', 'editTrip', 'sm', { id: x.id })}</div></div>` : finCompact(x, false)}</section>` +
@@ -545,10 +544,8 @@ function tripMenu() {
 
 const FUI = financeUI({ S, trip, mutate, render: (...a) => render(...a), deleteItem: (...a) => deleteItem(...a), tripTop: x => tripTop(x), guard: fn => guard(fn), hydrate: () => hydratePhotos() });
 const TUI = travelUI({ S, trip, CATEGORIES });
-let DISC = null;
 const EXP = exploreUI({
   S, byId: id => byId(id), trip: () => trip(), mutate, render: (...a) => render(...a), toast, guard: fn => guard(fn), isOnline, store,
-  getDiscovery: () => { if (!DISC) { DISC = browserDiscovery(store.configuredDbName()); DISC.purge().catch(() => {}); } return DISC; },
   tripPlaces: x => tripPlaces(x), openTrip: (id, v) => openTrip(id, v), saveActive: () => saveActive(), goExplore: () => go('explore'),
   planFromActivity: (tripId, actId) => { if (byId(tripId)) { S.activeId = tripId; saveActive(); FUI.actions.expFromActivity({ id: actId, mode: 'planned' }); } },
   touched: () => { S.meta.changes++; store.setMeta('backup', S.meta).catch(() => {}); },
@@ -1108,7 +1105,7 @@ async function exportBackup() {
 }
 
 const ACTIONS = {
-  go: d => go(d.v),
+  go: d => { if (d.v === 'explore') EXP.state().area = 'home'; go(d.v); }, // a aba Explorar sempre abre a tela inicial dela
   openTrip: d => openTrip(d.id, d.v),
   newTrip: d => tripModal(d.past === '1'),
   editTrip: d => tripModal(false, d.id),
@@ -1133,7 +1130,6 @@ const ACTIONS = {
   ...FUI.actions,
   ...ARC.actions,
   ...EXP.actions,
-  travelNear: () => EXP.openNear(),
   openTravel: d => { if (d.id && byId(d.id) && d.id !== S.activeId) { S.activeId = d.id; saveActive(); } S.travelDay = ''; S.travelTrip = S.activeId; go('travel', { force: true }); },
   travelExit: () => go('overview'),
   travelDay: d => { S.travelDay = d.d; S.travelTrip = trip()?.id || ''; render(); },
@@ -1255,7 +1251,7 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
-  initPWA(() => { netUI(); if (!$('modal').open && (S.view === 'home' || S.view === 'map' || S.view === 'settings')) render(); }, { onInstalled: () => toast('ATLAS instalado.') });
+  initPWA(() => { netUI(); if (!$('modal').open && (S.view === 'home' || S.view === 'map' || S.view === 'settings' || S.view === 'explore')) render(); }, { onInstalled: () => toast('ATLAS instalado.') });
   store.onBlocked(e => toast(e.message, { error: true }));
   installModalHistory();
   setModalHooks({ onOpen: onModalOpened, onDiscard: () => { if ($('modalform')?.dataset.kind === 'cxpreview') clearPending(); } });
@@ -1293,8 +1289,13 @@ async function init() {
   netUI();
   await guard(checkHash);
   await guard(offerPending);
+  // 0.6.0: importação de lugar interrompida (ex.: o app foi fechado enquanto o usuário conferia o nome no Google Maps).
+  if (!$('modal').open) await guard(() => EXP.resumeImport());
   document.documentElement.dataset.ready = '1';
   cleanupOrphans();
+  // Fase 3 (0.6.0): o cache descartável da descoberta automática (respostas públicas da Wikipedia/GDELT, nenhum dado do
+  // usuário) não é mais usado. Remove só o deste banco; lugares salvos e demais dados não são tocados.
+  globalThis.caches?.delete(`descoberta:${store.configuredDbName() || 'atlas'}`).catch(() => {});
 }
 
 init();

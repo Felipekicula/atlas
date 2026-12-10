@@ -214,6 +214,29 @@ aside { display: none; }
 dialog#modal { border: 0; padding: 0; margin: auto auto 0; width: 100%; max-width: 560px; max-height: 92dvh; border-radius: 26px 26px 0 0; background: var(--paper); color: var(--ink); box-shadow: 0 -20px 60px #0003; overflow: hidden; display: flex; flex-direction: column; }
 dialog#modal:not([open]) { display: none; }
 dialog#modal::backdrop { background: #17281f73; }
+/* 0.6.0 (Fase 1): importar lugar do Google Maps */
+.impcard { padding: 12px 14px; }
+.impcard .break, .impcard p { overflow-wrap: anywhere; }
+.impmap { height: 240px; border-radius: 14px; margin-top: 8px; overflow: hidden; }
+.impmore > summary { cursor: pointer; font-weight: 700; padding: 6px 0; }
+.impcand { padding: 6px 0; border-top: 1px solid #0000000f; }
+/* 0.6.0 (Fase 3): novo Explorar */
+.explorectx.isset { background: var(--forest); color: #fff; border-color: var(--forest); }
+.explorectx.isset .eyebrow { color: #b8d3c2; }
+.explorectx.isset h2 { font-size: 26px; line-height: 1.1; letter-spacing: -.02em; margin: 4px 0 8px; color: #fff; }
+.explorectx .ctxwhen { display: flex; align-items: center; gap: 6px; font-size: 15px; }
+.explorectx .ctxtrip { font-size: 14px; color: #dfeae2; margin-top: 2px; }
+.importcta { background: var(--sage2); border-color: var(--sage); }
+.importcta h2 { font-size: 18px; line-height: 1.25; }
+.shortgrid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+@media (min-width: 600px) { .shortgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.shortcut { display: flex; align-items: center; gap: 12px; min-height: 68px; padding: 12px 14px; background: var(--paper); border: 1px solid var(--line); border-radius: 18px; color: var(--ink); text-decoration: none; }
+.shortcut:hover, .shortcut:focus-visible { border-color: var(--mint); background: var(--sage2); }
+.shortcut .grow { min-width: 0; }
+.shortcut b { display: block; font-size: 16px; }
+.shortcut .small { display: block; overflow-wrap: anywhere; }
+.shortcut > .ico:last-child { flex: none; color: var(--muted); }
+.shortgrid + p, .shortgrid ~ p { margin-top: 10px; }
 /* BUG-001: o painel não encadeia rolagem para a página; o cabeçalho (barrinha) é a alça de arrastar para fechar. */
 dialog#modal { overscroll-behavior: contain; }
 .modalhead { touch-action: none; }

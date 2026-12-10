@@ -7,6 +7,7 @@ import { summarize } from './finance.js';
 import { itemLink } from './maps.js';
 import { travelDay, dayAgenda, pendingBefore, paidOnDay } from './journey.js';
 import { finQuality } from './finance-ui.js';
+import { NEAR_ME_URL } from './discovery/providers/agendas.js';
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const nowHHMM = (d = new Date()) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -68,7 +69,7 @@ export function travelUI(ctx) {
     const alerts = [f.overBudgetPaid && 'Os pagos já excedem o orçamento.', !f.overBudgetPaid && f.overBudgetProjected && 'O custo projetado excede o orçamento.', ...f.byCategory.filter(c => c.over).map(c => `${c.label} acima do limite.`), q.review && `${plural(q.review, 'pendência', 'pendências')} de revisão financeira.`].filter(Boolean);
     const money = `<section class="section travelmoney"><div class="sectionhead"><h2>Finanças</h2>${btn('Abrir', 'go', 'sm ghost', { v: 'expenses' })}</div><div class="finstats">${pd ? `<div class="card paid"><div class="eyebrow">Pago ${isToday ? 'hoje' : 'neste dia'}</div><strong>${formatCents(pd.cents)}</strong><small class="muted">${plural(pd.count, 'despesa', 'despesas')}${pd.partial ? ' · parcial' : ''}</small></div>` : ''}<div class="card"><div class="eyebrow">Saldo livre projetado</div><strong class="${f.projectedFree < 0 ? 'neg' : ''}">${f.budget === null ? 'Orçamento a definir' : formatCents(f.projectedFree)}</strong><small class="muted">${f.budget === null ? 'defina em Finanças' : q.partialTotals ? 'parcial — não definitivo' : 'viagem inteira'}</small></div></div>${alerts.length ? `<div class="alerts" style="margin-top:8px">${alerts.map(a => `<div class="alert neg compact">${ico('info')}<span class="grow">${esc(a)}</span></div>`).join('')}</div>` : ''}</section>`;
     const quick = (i, l, act, d = {}) => `<button type="button" class="quick" ${data({ act, ...d })}><span class="tile">${ico(i)}</span>${l}</button>`;
-    const actions = `<section class="section" aria-label="Ações rápidas"><div class="quickgrid travelquick">${quick('wallet', 'Registrar gasto', 'expenseOnDay', { d: key === 'none' ? '' : key })}${quick('camera', 'Memória ou foto', 'travelMemory', { d: key })}${quick('calendar', 'Roteiro completo', 'travelOpen', { v: 'itinerary', d: key })}${quick('map', 'Mapa', 'travelOpen', { v: 'map', d: key })}${quick('locate', 'Lugares próximos', 'travelNear')}${quick('pin', 'Lugares salvos', 'openSaved')}</div></section>`;
+    const actions = `<section class="section" aria-label="Ações rápidas"><div class="quickgrid travelquick">${quick('wallet', 'Registrar gasto', 'expenseOnDay', { d: key === 'none' ? '' : key })}${quick('camera', 'Memória ou foto', 'travelMemory', { d: key })}${quick('calendar', 'Roteiro completo', 'travelOpen', { v: 'itinerary', d: key })}${quick('map', 'Mapa', 'travelOpen', { v: 'map', d: key })}<a class="quick" href="${esc(NEAR_ME_URL)}" target="_blank" rel="noopener noreferrer" data-shortcut="near"><span class="tile">${ico('locate')}</span>Lugares próximos</a>${quick('pin', 'Lugares salvos', 'openSaved')}</div></section>`;
     const extras = travelExtensions.map(fn => fn(x, key)).join(''); // Fase F
     return head + nextCard + progress + money + actions + late + prevHtml + restHtml + extras;
   }

@@ -1,15 +1,24 @@
 // ATLAS — estado, navegação, telas e ações.
 // Todo texto do usuário passa por esc(); ações usam data-act (sem onclick inline).
-import { uid, esc, todayISO, isoDate, dates, fmt, fmtFull, fmtRange, dayName, money, isValidDate, insertByTime, normText } from './util.js';
-import { CATEGORIES, normTrip, normItem, normExpense, normMemory, rebucketDays, allItems, tripPhotoIds, parseBackup, parseMapsLink, parseSuggestions } from './model.js';
+import { uid, esc, todayISO, isoDate, dates, fmt, fmtFull, fmtRange, dayName, money, isValidDate, insertByTime, normText, parseDate } from './util.js';
+import { CATEGORIES, normTrip, normItem, normMemory, rebucketDays, allItems, tripPhotoIds, parseBackup, parseMapsLink, parseSuggestions, DEFAULT_TRAVELER_NAMES, DEFAULT_PEOPLE } from './model.js';
+import { summarize, travelerTotals, settlement, needsReview, addExpense, updateExpense, setBudget, setTravelerCount, renameTraveler, travelerName } from './finance.js';
+import { parseMoney, formatCents, centsToInput } from './money.js';
+import { financeUI, defaultFinState, finQuality } from './finance-ui.js';
+import { travelUI } from './travel-ui.js';
+import { archiveUI, defaultArchState } from './archive-ui.js';
+import { travelDay } from './journey.js';
+import { exploreUI, defaultDiscState } from './explore-ui.js';
+import { browserDiscovery } from './discovery/index.js';
+import { normLibrary } from './library.js';
 import * as store from './store.js';
-import { $, ico, btn, data, toast, modal, field, area, select, optional, more, compressImage } from './ui.js';
-import { maplink, itemLink, itemQuery, routeStops, routeURL, routeChunks, initMap, hasCoordsItem } from './maps.js';
+import { $, ico, btn, data, toast, modal, field, moneyField, area, select, optional, more, compressImage, setModalHooks } from './ui.js';
+import { maplink, itemLink, itemQuery, routeStops, routeURL, routeChunks, initMap, initHistoryMap, hasCoordsItem } from './maps.js';
 import { INTENTS, buildPrompt, appBase, hashPayload, decodePayload, parseConnect, readPasted, matchTrip, findDuplicate, findRescheduleTarget, applyConnect } from './connect.js';
-import { buildBackup, backupFileName, applyImport, migrateLegacy } from './backup.js';
+import { buildBackup, backupFileName, applyImport, migrateLegacy, buildPreMigrationBackup, buildLegacyBackup } from './backup.js';
 import { initPWA, pwa, isStandalone, isIOS, isOnline, promptInstall, applyUpdate } from './pwa.js';
 
-const S = { trips: [], activeId: null, view: 'home', day: '', filter: 'all', search: '', leaf: null, stale: false, meta: { lastBackupAt: null, changes: 0 }, persistAsked: false, showPlaces: true, myLoc: null, connectLoc: null, installDismissed: false, updateDismissed: false };
+const S = { disc: defaultDiscState(), library: normLibrary(null), arch: defaultArchState(), keptLate: new Set(), travelDay: '', travelTrip: '', fin: defaultFinState(), travelerNames: DEFAULT_TRAVELER_NAMES, snapshot: false, dataIssues: null, reorder: false, trips: [], activeId: null, view: 'home', day: '', filter: 'all', search: '', leaf: null, stale: false, meta: { lastBackupAt: null, changes: 0 }, persistAsked: false, showPlaces: true, myLoc: null, connectLoc: null, installDismissed: false, updateDismissed: false };
 const photoUrls = new Map();
 const categories = Object.entries(CATEGORIES).map(([k, v]) => [k, v[0]]);
 
@@ -77,8 +86,10 @@ function afterChange(id) {
   store.setMeta('backup', S.meta).catch(() => {});
   if (!S.persistAsked) { S.persistAsked = true; store.requestPersist(); }
 }
+const norm = t => normTrip(t, { travelerNames: S.travelerNames });
 async function reloadAll() {
-  S.trips = (await store.getAllTrips()).map(normTrip);
+  S.trips = (await store.getAllTrips()).map(norm);
+  S.library = normLibrary(await store.getMeta('library').catch(() => null));
 }
 const saveActive = () => store.setMeta('activeTripId', S.activeId).catch(() => {});
 // Executa uma ação; erros viram aviso visível. data-busy indica ações em andamento.
@@ -111,7 +122,8 @@ function dropPhotoUrls(ids) {
 /** Remove fotos sem referência (ex.: memória excluída com a aba fechada antes do fim do "Desfazer"). */
 async function cleanupOrphans() {
   try {
-    const used = new Set(S.trips.flatMap(tripPhotoIds));
+    // Fotos citadas pela cópia anterior à V2 também são preservadas (recuperação completa).
+    const used = new Set([...S.trips.flatMap(tripPhotoIds), ...(await store.snapshotPhotoIds())]);
     const old = Date.now() - 3600e3;
     const orphans = (await store.getAllPhotos()).filter(p => !used.has(p.id) && Date.parse(p.createdAt || 0) < old).map(p => p.id);
     if (orphans.length) await store.deletePhotos(orphans);
@@ -119,64 +131,173 @@ async function cleanupOrphans() {
 }
 
 // ---------------- navegação ----------------
-const navs = [['home', 'Viagens', 'home'], ['itinerary', 'Roteiro', 'calendar'], ['map', 'Mapa', 'map'], ['explore', 'Explorar', 'compass'], ['expenses', 'Gastos', 'wallet'], ['memories', 'Memórias', 'book']];
+const MAIN_TABS = [['home', 'Início', 'home'], ['explore', 'Explorar', 'compass'], ['trips', 'Viagens', 'case'], ['archive', 'Acervo', 'archive']];
+const TRIP_TABS = [['overview', 'Visão geral', 'info'], ['itinerary', 'Roteiro', 'calendar'], ['map', 'Mapa', 'map'], ['expenses', 'Finanças', 'wallet'], ['memories', 'Memórias', 'camera']];
+const TRIP_VIEWS = new Set(TRIP_TABS.map(t => t[0]));
+const mainOf = v => (TRIP_VIEWS.has(v) || v === 'travel' ? 'trips' : v === 'settings' ? 'archive' : v);
+const inTrip = v => TRIP_VIEWS.has(v) || v === 'travel';
+/** Créditos exibidos em Configurações → Créditos e licenças (Fase G2). */
+const CREDITS = [
+  ['Mapas', '© colaboradores do OpenStreetMap — dados sob a licença ODbL', 'https://www.openstreetmap.org/copyright'],
+  ['Biblioteca de mapas', 'Leaflet 1.9.4 — licença BSD-2-Clause', 'https://leafletjs.com/'],
+  ['Atrações', 'Textos da Wikipedia em português (colaboradores) — CC BY-SA 4.0', 'https://creativecommons.org/licenses/by-sa/4.0/deed.pt_BR'],
+  ['Imagens', 'Wikimedia Commons — autor e licença indicados em cada imagem', 'https://commons.wikimedia.org/'],
+  ['Notícias (experimental)', 'GDELT Project — índice de notícias; o texto fica no site de origem', 'https://www.gdeltproject.org/'],
+  ['Sugestões e regras', 'Ordenação e classificação calculadas no aparelho por regras fixas (não é inteligência artificial)', ''],
+];
+const VIEW_TITLE = Object.fromEntries([...MAIN_TABS, ...TRIP_TABS, ['settings', 'Configurações'], ['travel', 'Modo viagem']].map(t => [t[0], t[1]]));
+// Identidade definitiva (D-V2-41): ilustração do gato, a mesma dos ícones do PWA (sem redesenho).
+const BRAND_IMG = '<img src="icons/atlas-192.png" alt="" width="40" height="40" decoding="async">';
+const tabBtn = (cls, [v, l, i], on) => `<button type="button" class="${cls}${on ? ' active' : ''}" data-act="go" data-v="${v}"${on ? ' aria-current="page"' : ''}>${ico(i)}<span>${l}</span></button>`;
 function nav() {
-  const x = trip();
-  $('desktopnav').innerHTML = '<div class="eyebrow">Menu principal</div>' + navs.map(([v, l, i]) => `<button type="button" class="navbtn ${S.view === v ? 'active' : ''}" data-act="go" data-v="${v}">${ico(i)}${l}</button>`).join('');
-  $('mobilenav').innerHTML = navs.map(([v, l, i]) => `<button type="button" class="${S.view === v ? 'active' : ''}" data-act="go" data-v="${v}">${ico(i)}${l}</button>`).join('');
-  $('crumb').textContent = navs.find(n => n[0] === S.view)[1] + (S.view !== 'home' && x ? ' / ' + x.title : '');
-  $('backupside').textContent = backupDue() ? 'Faz tempo sem backup. Exporte uma cópia das suas viagens.' : 'Guarde suas viagens com uma cópia de segurança.';
+  const x = trip(), main = mainOf(S.view);
+  $('mobilenav').innerHTML = MAIN_TABS.map(t => tabBtn('navbtn', t, t[0] === main)).join('');
+  $('desktopnav').innerHTML = `<button type="button" class="btn primary full railnew" data-act="newTrip">${ico('plus')} Nova viagem</button>` + MAIN_TABS.map(t => tabBtn('railbtn', t, t[0] === main)).join('') +
+    (x ? `<div class="railtrip"><div class="eyebrow">${esc(x.title)}</div>${TRIP_TABS.map(t => tabBtn('railbtn sub', t, t[0] === S.view)).join('')}</div>` : '');
+  const bar = $('appbar');
+  if (S.view === 'travel' && x) {
+    bar.innerHTML = `<button type="button" class="iconbtn" aria-label="Sair do modo viagem" data-act="travelExit">${ico('back')}</button><span class="title">Modo viagem</span><button type="button" class="iconbtn" aria-label="Opções da viagem" data-act="tripMenu">${ico('more')}</button>`;
+  } else if (TRIP_VIEWS.has(S.view) && x) {
+    bar.innerHTML = `<button type="button" class="iconbtn" aria-label="Voltar para Viagens" data-act="back">${ico('back')}</button><span class="title">${esc(x.title)}</span><button type="button" class="iconbtn" aria-label="Opções da viagem" data-act="tripMenu">${ico('more')}</button>`;
+  } else if (S.view === 'settings') {
+    bar.innerHTML = `<button type="button" class="iconbtn" aria-label="Voltar para Acervo" data-act="back">${ico('back')}</button><span class="title">Configurações</span>`;
+  } else {
+    bar.innerHTML = `<div class="brand"><span class="brandmark">${BRAND_IMG}</span><span>ATLAS</span></div><span class="title"></span>${S.view === 'home' ? `<button type="button" class="iconbtn" aria-label="Nova viagem" data-act="newTrip">${ico('plus')}</button>` : ''}<button type="button" class="iconbtn" aria-label="Configurações" data-act="go" data-v="settings">${ico('gear')}</button>`;
+  }
 }
-function go(v) {
+
+// Histórico: cada tela e cada painel aberto têm uma entrada, para o botão Voltar do Android (e do navegador)
+// fechar o painel ou voltar à tela anterior, sem sair do app.
+// Fase D: ao fechar um painel, a entrada dele sai do histórico NA HORA (history.back() chamado dentro do close(),
+// não no evento "close", que é assíncrono). Enquanto essa volta não termina (ignorePop > 0), entradas novas
+// (outra tela, outro painel) ficam na fila e só são gravadas depois — nada se perde nem é desfeito pela volta.
+let ignorePop = 0, closingByPop = false, modalEntry = null, viewQueued = false;
+const pending = [];
+const viewState = extra => ({ atlas: 1, view: S.view, trip: S.activeId, ...extra });
+const push = st => { try { history.pushState(st, ''); } catch { /* sem histórico */ } };
+function whenSettled(fn) { if (ignorePop) pending.push(fn); else fn(); }
+function pushView() {
+  if (!ignorePop) { push(viewState()); return; }
+  if (viewQueued) return;
+  viewQueued = true;
+  pending.push(() => { viewQueued = false; push(viewState()); });
+}
+function onModalOpened() {
+  modalEntry = 'queued';
+  whenSettled(() => { if (modalEntry === 'queued') { push(viewState({ modal: 1 })); modalEntry = 'pushed'; } });
+}
+/** Chamado de forma síncrona sempre que o painel fecha (close() do app, do teste ou do formulário). */
+function leaveModalEntry() {
+  const had = modalEntry;
+  modalEntry = null;
+  if (closingByPop) return; // a entrada já saiu pelo botão Voltar
+  if (had === 'pushed') { ignorePop++; history.back(); }
+}
+function onPopState(e) {
+  if (ignorePop) {
+    ignorePop--;
+    if (!ignorePop) pending.splice(0).forEach(f => f());
+    return;
+  }
+  if ($('modal').open) {
+    if ($('modalform')?.dataset.kind === 'cxpreview') clearPending();
+    closingByPop = true;
+    $('modal').close();
+    closingByPop = false;
+    return;
+  }
+  const st = e.state;
+  if (st?.trip && byId(st.trip)) S.activeId = st.trip;
+  S.view = st?.atlas && VIEWS[st.view] ? st.view : 'home';
+  if (inTrip(S.view) && !trip()) S.view = 'trips';
+  S.reorder = false;
+  render();
+}
+/** Espera o histórico assentar — evita que uma recarga logo após fechar um painel seja cancelada pela volta. */
+const historySettled = () => new Promise(r => { let n = 0; const t = () => (!ignorePop || ++n > 40 ? r() : setTimeout(t, 25)); t(); });
+/**
+ * O fechamento por Esc (nativo) não passa pelo close() do app: trata no evento "close".
+ * Os fechamentos pelo close() são contados — o evento "close" deles chega depois (assíncrono) e pode coincidir com
+ * um painel NOVO já aberto; sem a contagem, esse evento atrasado apagaria a entrada do painel novo.
+ */
+let apiCloses = 0;
+function onModalClosed() {
+  if (apiCloses) { apiCloses--; return; }
+  if (modalEntry) leaveModalEntry();
+}
+function installModalHistory() {
+  const m = $('modal'), nativeClose = HTMLDialogElement.prototype.close;
+  m.close = function (...args) { if (this.open) { apiCloses++; leaveModalEntry(); } return nativeClose.apply(this, args); };
+}
+
+function go(v, { push = true, force = false } = {}) {
   if (!VIEWS[v]) return;
+  if (inTrip(v) && !trip()) v = 'trips';
+  const changed = v !== S.view || force;
   S.view = v;
+  if (v !== 'itinerary') S.reorder = false;
   render();
   window.scrollTo({ top: 0, behavior: 'instant' });
+  if (push && changed) pushView();
 }
 function openTrip(id, v = 'itinerary') {
   if (!byId(id)) return;
-  S.activeId = id; S.day = ''; S.search = ''; S.filter = 'all';
+  S.activeId = id; S.day = ''; S.search = ''; S.filter = 'all'; S.fin = defaultFinState();
   saveActive();
-  go(VIEWS[v] ? v : 'itinerary');
+  go(VIEWS[v] ? v : 'itinerary', { force: true });
 }
 function render() {
+  if (S.fatal) return; // tela de erro (ex.: configuração do banco) nunca é substituída
   if (S.leaf) { try { S.leaf.stop(); S.leaf.remove(); } catch { /* mapa já desmontado */ } S.leaf = null; }
   S.stale = false;
   nav();
-  const x = trip();
-  $('app').innerHTML = S.view !== 'home' && !x ? noTrip() : VIEWS[S.view](x);
-  if (S.view === 'map' && x) S.leaf = initMap($('leafmap'), getList(x, currentKey()), { places: S.showPlaces ? pendingPlaces(x) : [], myLoc: S.myLoc });
+  const x = trip(), v = S.view;
+  $('app').innerHTML = inTrip(v) && !x ? noTrip(v) : VIEWS[v](x);
+  document.title = `${VIEW_TITLE[v] || 'ATLAS'}${TRIP_VIEWS.has(v) && x ? ' · ' + x.title : ''} — ATLAS`;
+  if (v === 'map' && x) S.leaf = initMap($('leafmap'), getList(x, currentKey()), { places: S.showPlaces ? pendingPlaces(x) : [], myLoc: S.myLoc });
+  if (v === 'explore') S.leaf = EXP.afterRender();
+  if (S.leaf) $('fallback')?.classList.add('hidden'); // mapa carregado: some o aviso
+  if (v === 'archive' && ARC.state().tab === 'places' && $('histmap')) {
+    S.leaf = isOnline() ? initHistoryMap($('histmap'), ARC.mapPoints()) : null;
+    if (S.leaf) $('histfallback')?.classList.add('hidden');
+    else if ($('histfallback')) $('histfallback').innerHTML = `${ico('map')}<p class="small muted">${isOnline() ? 'Mapa indisponível neste navegador.' : 'Sem conexão: o fundo do mapa não carrega offline.'} A lista de lugares visitados continua abaixo.</p>`;
+  }
+  for (const sel of ['.day.active', '#tripnav .active']) {
+    const el = document.querySelector(sel), box = el?.parentElement;
+    if (el && box) box.scrollLeft = el.offsetLeft - (box.clientWidth - el.offsetWidth) / 2;
+  }
   hydratePhotos();
 }
 
 // ---------------- pedaços de tela ----------------
-function head(x, title, sub, action = '') {
-  const eyebrow = S.view === 'home' ? 'Seu mundo, suas histórias' : `${esc(x.title)} · ${esc(fmtRange(x.start, x.end))}`;
-  return `<div class="header"><div><div class="eyebrow">${eyebrow}</div><h1>${title}</h1><p class="muted">${sub}</p></div>${action}</div>`;
-}
+const page = (title, sub = '') => `<div class="pagehead"><h1>${title}</h1>${sub ? `<p>${sub}</p>` : ''}</div>`;
 function mapAnchor(e, label = 'Mapa') {
   const h = itemLink(e);
   return h ? `<a class="btn sm" target="_blank" rel="noopener noreferrer" href="${esc(h)}">${ico('pin')} ${label}</a>` : '';
 }
-const noTrip = () => `<div class="empty" style="margin-top:20px"><h3>Nenhuma viagem por aqui.</h3><p class="muted small">Crie uma viagem para usar o roteiro, o mapa, os gastos e as memórias.</p><div>${btn('＋ Nova viagem', 'newTrip', 'primary')}</div></div>`;
+const noTrip = v => page(VIEW_TITLE[v] || 'Viagem') + `<div class="empty"><h3>${v === 'explore' ? 'Nenhuma viagem para guardar lugares.' : 'Nenhuma viagem por aqui.'}</h3><p>Crie uma viagem para usar ${v === 'explore' ? 'os lugares salvos' : 'o roteiro, o mapa, as finanças e as memórias'}.</p><div class="row wrap">${btn(ico('plus') + ' Nova viagem', 'newTrip', 'primary')}</div></div>`;
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-
-function heroArt() {
-  return `<svg class="heroart" viewBox="0 0 600 360" preserveAspectRatio="xMidYMid slice"><defs><pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M28 0H0V28" fill="none" stroke="#cce0bd" stroke-opacity=".13"/></pattern></defs><rect width="600" height="360" fill="#2d5945"/><rect width="600" height="360" fill="url(#grid)"/><g fill="none" stroke="#c1d8a9" stroke-opacity=".32">${Array.from({ length: 15 }, (_, i) => `<path d="M${260 - i * 16} -30 Q${590 + i * 9} ${30 + i * 6} ${475 + i * 11} ${155 + i * 5} T${370 + i * 12} 390"/>`).join('')}</g><path d="M90 285 Q210 310 280 200 T425 112 Q480 85 520 165" fill="none" stroke="#d7ed9e" stroke-width="3" stroke-dasharray="6 7"/><g fill="#d7ed9e"><circle cx="90" cy="285" r="7"/><circle cx="280" cy="200" r="7"/><circle cx="520" cy="165" r="7"/></g><circle cx="425" cy="112" r="15" fill="#d7ed9e" fill-opacity=".2" stroke="#d7ed9e"/><circle cx="425" cy="112" r="5" fill="#d7ed9e"/><g transform="translate(540 45)" stroke="#e0ebd7" fill="none"><circle r="23"/><path d="M0-17 6 6 0 2-6 6Z" fill="#d7ed9e"/></g><text x="540" y="14" fill="#d7ed9e" font-size="10" text-anchor="middle">N</text></svg>`;
-}
+const ART = cls => `<svg ${cls ? `class="${cls}"` : ''} viewBox="0 0 360 240" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><rect width="360" height="240" fill="#24574a"/><circle cx="282" cy="62" r="34" fill="#b3d4bd" opacity=".85"/><path d="M0 150 70 92l52 40 66-62 74 66 48-34 50 40v98H0z" fill="#3d6f5c"/><path d="M0 182c60-30 120-6 180-24s120-18 180 4v78H0z" fill="#1d4a3e"/><path d="M0 214c80-14 170 10 360-8v34H0z" fill="#173e35"/></svg>`;
+const cover = (x, cls = '') => (x.coverPhotoId ? `<img ${cls ? `class="${cls}"` : ''} alt="" data-photo="${esc(x.coverPhotoId)}">` : ART(cls));
+const statusLabel = x => (isPast(x) ? 'Realizada' : ongoing(x) ? 'Em andamento' : x.start ? 'Próxima' : 'Em planejamento');
+const tripMeta = x => `${fmtRange(x.start, x.end)} · ${plural(x.people, 'viajante', 'viajantes')}`;
 function heroDates(x) {
   if (!x.start) return 'Datas a definir';
   return x.start.slice(0, 4) === x.end.slice(0, 4) ? `${fmt(x.start)} — ${fmt(x.end)} · ${x.start.slice(0, 4)}` : `${fmtFull(x.start)} — ${fmtFull(x.end)}`;
 }
+const CHEV = '<svg class="ico chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
 function tripCard(x) {
-  const label = isPast(x) ? 'Realizada' : ongoing(x) ? 'Em andamento' : 'Em planejamento';
-  const art = x.coverPhotoId ? `<img alt="" data-photo="${esc(x.coverPhotoId)}">` : ico(isPast(x) ? 'book' : 'map');
-  return `<div class="panel tripcard"><div class="tripart">${art}</div><div class="grow"><div class="eyebrow">${label}</div><h3>${esc(x.title)}</h3><div class="muted small">${esc(fmtRange(x.start, x.end))} · ${x.people} viajante(s)</div></div><button type="button" class="iconbtn" title="Abrir viagem" data-act="openTrip" ${data({ id: x.id, v: isPast(x) ? 'memories' : 'itinerary' })}>${ico('arrow')}</button></div>`;
+  return `<button type="button" class="tripcard" ${data({ act: 'openTrip', id: x.id, v: isPast(x) ? 'memories' : 'overview' })}><span class="thumb">${cover(x)}</span><span class="body"><span class="eyebrow">${statusLabel(x)}</span><strong class="cardtitle">${esc(x.title)}</strong><span class="small muted">${esc(tripMeta(x))}</span></span>${CHEV}</button>`;
 }
+function tripTop(x) {
+  return `<header class="triphead"><span class="thumb">${cover(x)}</span><div class="grow"><div class="eyebrow">${statusLabel(x)}</div><h1>${esc(x.title)}</h1><div class="sub">${esc(tripMeta(x))}</div></div></header>` +
+    `<nav class="triptabs" id="tripnav" aria-label="Seções da viagem">${TRIP_TABS.map(([v, l, i]) => `<button type="button" class="${S.view === v ? 'active' : ''}" data-act="go" data-v="${v}"${S.view === v ? ' aria-current="page"' : ''}>${ico(i)}<span>${l}</span>${v === 'expenses' && finQuality(x).review ? '<span class="dotbadge sm" aria-hidden="true"></span>' : ''}</button>`).join('')}</nav>`;
+}
+const quick = (i, l, act, d = {}) => `<button type="button" class="quick" ${data({ act, ...d })}><span class="tile">${ico(i)}</span>${l}</button>`;
 /** Convite discreto de instalação: só fora do modo instalado, quando o navegador permite, até o usuário dispensar. */
 function installRow() {
   if (isStandalone() || S.installDismissed || !(pwa.canPrompt || isIOS())) return '';
-  return `<div class="panel row wrap installrow" id="installrow" style="margin-top:12px"><span class="miniicon">${ico('compass')}</span><div class="grow"><h3>Instalar o ATLAS</h3><p class="small muted">Abre como app, em tela cheia, e funciona sem internet depois da primeira abertura.</p></div>${isIOS() ? btn('Como instalar', 'installHelp', 'sm') : btn('Instalar', 'install', 'sm primary')}${btn('Agora não', 'installDismiss', 'sm ghost')}</div>`;
+  return `<div class="card row wrap installrow section" id="installrow"><span class="tile appicon"><img src="icons/atlas-192.png" alt="" width="44" height="44"></span><div class="grow"><h3>Instalar o ATLAS</h3><p class="small muted">Abre como app, em tela cheia, e funciona sem internet depois da primeira abertura.</p></div>${isIOS() ? btn('Como instalar', 'installHelp', 'sm') : btn('Instalar', 'install', 'sm primary')}${btn('Agora não', 'installDismiss', 'sm ghost')}</div>`;
 }
 function netUI() {
   $('netstatus').classList.toggle('hidden', isOnline());
@@ -185,51 +306,176 @@ function netUI() {
 function installHelp() {
   modal('Instalar no iPhone ou iPad', `<ol class="steps"><li>No <b>Safari</b>, toque em <b>Compartilhar</b> (quadrado com seta para cima).</li><li>Escolha <b>Adicionar à Tela de Início</b>.</li><li>Toque em <b>Adicionar</b>. O ATLAS aparece como app.</li></ol><div class="note">No iPhone, o app da tela de início guarda os dados separados do Safari. Se você já usa o ATLAS no Safari, exporte um backup aqui e importe no app instalado. Links do ChatGPT costumam abrir no Safari: no app instalado, use <b>Explorar → Colar resposta</b>.</div>`, async () => false, { submitLabel: 'Entendi', cancelLabel: 'Fechar' });
 }
-
 function backupDue() {
   const { lastBackupAt: lb, changes } = S.meta;
   const age = lb ? (Date.now() - Date.parse(lb)) / 864e5 : Infinity;
   return changes >= 30 || (changes >= 5 && age >= 7);
 }
+const backupNote = () => (backupDue() ? `<div class="note warn row wrap" id="backupreminder"><span class="grow">Faz tempo que você não exporta um backup. Guarde uma cópia fora deste navegador.</span>${btn('Exportar', 'export', 'sm')}</div>` : '');
 
-// ---------------- telas ----------------
+/** Próxima atividade de hoje, se a viagem está em andamento. */
+function nextActivity(x) {
+  if (!ongoing(x)) return null;
+  const day = todayISO(), list = x.days[day] || [];
+  return { day, e: list.find(i => i.status !== 'done') || null, done: list.filter(i => i.status === 'done').length, total: list.length };
+}
+function nextCard(x, n) {
+  if (!n) return '';
+  if (!n.e) return `<div class="card nextcard"><div class="eyebrow">Hoje</div><h3>${n.total ? 'Tudo concluído por hoje.' : 'Nenhuma atividade para hoje.'}</h3><div class="row wrap" style="margin-top:10px">${btn('Abrir roteiro', 'openTrip', 'sm', { id: x.id, v: 'itinerary' })}</div></div>`;
+  const link = itemLink(n.e);
+  return `<div class="card nextcard"><div class="eyebrow">Próxima atividade · hoje</div><div class="when" style="margin-top:8px">${esc(n.e.time || 'Sem horário')}</div><h3 class="break">${esc(n.e.title)}</h3>${n.e.place ? `<p class="small muted break">${esc(n.e.place)}</p>` : ''}<div class="progress"><span style="width:${n.total ? (n.done / n.total) * 100 : 0}%"></span></div><p class="small muted">${n.done} de ${n.total} concluídas</p><div class="row wrap" style="margin-top:10px">${btn(ico('check') + ' Concluir', 'toggleDone', 'primary', { id: n.e.id, d: n.day, trip: x.id })}${link ? `<a class="btn" target="_blank" rel="noopener noreferrer" href="${esc(link)}">${ico('nav')} Como chegar</a>` : ''}</div></div>`;
+}
+/** Resumo financeiro compacto — só com orçamento definido (nunca mostra zero no lugar de "a definir"). */
+/** Resumo financeiro compacto — só com orçamento definido (nunca mostra zero no lugar de "a definir"). */
+function finCompact(x, link = true) {
+  const f = summarize(x), q = finQuality(x);
+  if (f.budget === null) return '';
+  return `<div class="card fincard"><div class="row between"><div class="grow"><div class="eyebrow">Saldo livre projetado${q.partialTotals ? ' · parcial' : ''}</div><div class="stat ${f.projectedFree < 0 ? 'neg' : ''}">${formatCents(f.projectedFree)}</div></div>${link ? btn(ico('wallet') + ' Finanças', 'openTrip', 'sm soft', { id: x.id, v: 'expenses' }) : ''}</div><div class="stack${f.overBudgetProjected ? ' over' : ''}"><span class="p" style="width:${Math.min(100, (f.paid / Math.max(f.budget, f.projected)) * 100)}%"></span><span class="q" style="width:${Math.min(100, (f.planned / Math.max(f.budget, f.projected)) * 100)}%"></span></div><p class="small muted">${formatCents(f.paid)} pagos · ${formatCents(f.planned)} previstos · orçamento ${formatCents(f.budget)}</p></div>`;
+}
+
+// ---------------- telas principais ----------------
 function home() {
-  const planning = sortedPlanning(), past = sortedPast(), x = nextTrip();
+  const x = nextTrip();
+  if (!S.trips.length) {
+    return page('Início', 'Planeje, acompanhe e guarde suas viagens.') +
+      `<div class="empty"><span class="tile" style="margin:0 auto 12px">${ico('case')}</span><h3>Nenhuma viagem ainda.</h3><p>Crie a primeira viagem: só o nome é obrigatório. Datas, viajantes e orçamento podem vir depois.</p><div class="row wrap">${btn(ico('plus') + ' Nova viagem', 'newTrip', 'primary')}${btn('Registrar viagem anterior', 'newTrip', '', { past: 1 })}</div></div>` + installRow();
+  }
   const hero = x
-    ? `<div class="hero">${x.coverPhotoId ? `<img class="heroart" alt="" data-photo="${esc(x.coverPhotoId)}">` : heroArt()}<div><span class="pill">● ${ongoing(x) ? 'Em andamento' : 'Próxima aventura'}</span><div class="eyebrow" style="margin-top:20px">${esc(x.city)}</div><h1>${esc(x.title)}<span style="color:var(--lime)">.</span></h1><p>${esc(heroDates(x))}</p></div><div class="herofoot"><div class="meta"><span>${ico('calendar')} ${x.start ? dates(x.start, x.end).length + ' dias' : 'Datas a definir'}</span><span>${ico('users')} ${plural(x.people, 'viajante', 'viajantes')}</span><span>${ico('pin')} ${allItems(x).filter(itemQuery).length} paradas</span></div>${btn('Abrir viagem ' + ico('arrow'), 'openTrip', 'lime', { id: x.id })}</div></div>`
-    : `<div class="empty"><h3>O mundo está esperando.</h3><p class="muted">Cadastre sua próxima viagem.</p><div>${btn('＋ Nova viagem', 'newTrip', 'primary')}</div></div>`;
-  const cities = new Set(past.map(p => normText(p.city || p.title)).filter(Boolean)).size;
-  const lb = S.meta.lastBackupAt;
-  const status = (lb ? `Último backup em ${fmtFull(isoDate(new Date(lb)))}` : 'Nenhum backup exportado ainda') + (S.meta.changes ? ` · ${plural(S.meta.changes, 'alteração', 'alterações')} desde então` : '');
-  return head(null, 'Minhas viagens.', 'Planeje o próximo destino. Guarde as histórias do caminho.', btn('＋ Nova viagem', 'newTrip', 'primary')) + hero +
-    `<div class="section"><div class="grid three"><div class="panel mini"><span class="miniicon">${ico('compass')}</span><div><div class="stat">${S.trips.length}</div><div class="muted small">Viagens no acervo</div></div></div><div class="panel mini"><span class="miniicon">${ico('pin')}</span><div><div class="stat">${cities}</div><div class="muted small">Cidades visitadas</div></div></div><div class="panel mini fullmobile"><span class="miniicon">${ico('book')}</span><div><div class="stat">${S.trips.reduce((n, t) => n + t.memories.length, 0)}</div><div class="muted small">Memórias guardadas</div></div></div></div></div>` +
-    `<section class="section"><div class="sectionhead"><h2>Em planejamento</h2>${btn(ico('chat') + ' Ideias com ChatGPT', 'connect', 'sm')}</div><div class="grid">${planning.map(tripCard).join('') || '<p class="muted">Nenhuma viagem planejada.</p>'}</div></section>` +
-    `<section class="section"><div class="sectionhead"><h2>Memórias de viagem</h2>${btn('＋ Viagem anterior', 'newTrip', 'sm', { past: 1 })}</div>${past.length ? `<div class="grid">${past.map(tripCard).join('')}</div>` : `<div class="empty"><span style="color:var(--forest)">${ico('book')}</span><h3>O começo do seu atlas.</h3><p class="muted small">Adicione uma viagem que já fez para preservar suas lembranças.</p>${btn('Cadastrar viagem anterior', 'newTrip', '', { past: 1 })}</div>`}</section>` +
-    `<section class="section"><div class="sectionhead"><h2>Dados e backup</h2></div><div class="panel row wrap"><div class="grow"><h3>Seu acervo fica com você.</h3><p class="small muted">Exporte um arquivo JSON e importe em outro navegador.</p><p class="small muted" id="backupstatus">${esc(status)}</p></div>${btn('Exportar', 'export', 'sm')}${btn('Importar', 'import', 'sm')}</div>${installRow()}${backupDue() ? '<div class="note" id="backupreminder">Lembrete: faz tempo que você não exporta um backup. Guarde uma cópia fora deste navegador.</div>' : ''}</section>`;
+    ? `<section class="hero">${cover(x, 'cover')}<span class="tag">${ongoing(x) ? 'EM ANDAMENTO' : 'PRÓXIMA VIAGEM'}</span><div><h2 class="break">${esc(x.title)}</h2><div class="meta">${esc(heroDates(x))} · ${plural(x.people, 'viajante', 'viajantes')}</div>${ongoing(x) ? `<div class="herobtns">${btn(ico('nav') + ' Modo viagem', 'openTravel', 'light', { id: x.id })}${btn('Abrir viagem ' + ico('arrow'), 'openTrip', 'ghostlight', { id: x.id, v: 'overview' })}</div>` : btn('Continuar planejamento ' + ico('arrow'), 'openTrip', 'light full', { id: x.id, v: 'itinerary' })}</div></section>`
+    : `<div class="empty"><h3>Nenhuma viagem planejada.</h3><p>Suas viagens anteriores estão no Acervo.</p><div class="row wrap">${btn(ico('plus') + ' Nova viagem', 'newTrip', 'primary')}</div></div>`;
+  const next = x ? nextCard(x, nextActivity(x)) : '', fin = x ? finCompact(x) : '';
+  return page(x ? (ongoing(x) ? 'Viagem em andamento' : 'Próxima viagem') : 'Início') + hero +
+    (next ? `<div class="section">${next}</div>` : '') +
+    (fin ? `<section class="section"><div class="sectionhead"><h2>Orçamento</h2></div>${fin}</section>` : '') +
+    `<section class="section"><div class="sectionhead"><h2>Acesso rápido</h2></div><div class="quickgrid">${x ? quick('wallet', 'Registrar gasto', 'quickExpense', { id: x.id }) : ''}${quick('plus', 'Nova viagem', 'newTrip')}${quick('pin', 'Lugares salvos', 'openSaved')}</div></section>` +
+    backupNote() + installRow();
 }
 
-function dayTabs(x) {
-  const cur = currentKey();
-  return `<div class="tabs">${dayKeys(x).map(k => k === 'none'
-    ? `<button type="button" class="tab ${cur === k ? 'active' : ''}" data-act="day" data-d="none">Sem dia<small>A definir</small></button>`
-    : `<button type="button" class="tab ${cur === k ? 'active' : ''}" data-act="day" data-d="${k}">${esc(dayName(k))}<small>${fmt(k)}</small></button>`).join('')}</div>`;
+function trips() {
+  const going = S.trips.filter(t => !isPast(t) && ongoing(t));
+  const next = sortedPlanning().filter(t => !ongoing(t)), past = sortedPast();
+  const sec = (title, list, emptyHtml) => `<section class="section"><div class="sectionhead"><h2>${title}</h2>${list.length ? `<span class="pill">${list.length}</span>` : ''}</div>${list.map(tripCard).join('') || emptyHtml}</section>`;
+  return page('Viagens', 'Planejadas, em andamento e realizadas.') +
+    `<div class="row wrap">${btn(ico('plus') + ' Nova viagem', 'newTrip', 'primary')}${btn('Registrar viagem anterior', 'newTrip', '', { past: 1 })}</div>` +
+    (going.length ? sec('Em andamento', going, '') : '') +
+    sec('Próximas', next, '<p class="muted small">Nenhuma viagem planejada.</p>') +
+    sec('Anteriores', past, `<div class="empty"><h3>Nenhuma viagem anterior.</h3><p>Registre viagens que você já fez para guardar as memórias.</p><div class="row">${btn('Registrar viagem anterior', 'newTrip', '', { past: 1 })}</div></div>`);
 }
+
+function backupStatus() {
+  const lb = S.meta.lastBackupAt;
+  return (lb ? `Último backup em ${fmtFull(isoDate(new Date(lb)))}` : 'Nenhum backup exportado ainda') + (S.meta.changes ? ` · ${plural(S.meta.changes, 'alteração', 'alterações')} desde então` : '');
+}
+const reviewTrips = () => S.trips.filter(t => FUI.reviewCount(t)).slice(0, 6);
+function settings() {
+  const n = S.travelerNames, issues = S.dataIssues, cfg = store.resolveDbConfig();
+  return page('Configurações', 'Viajantes padrão, dados e backup.') +
+    `<section class="section"><div class="sectionhead"><h2>Viajantes padrão</h2></div><form class="card formgrid" data-form="names" id="namesform"><p class="small muted">Usados ao criar novas viagens. As viagens já cadastradas mantêm os nomes que têm (edite-os em cada viagem).</p><label>Primeiro viajante<input name="n0" value="${esc(n[0] || 'Eu')}" maxlength="40" required autocomplete="off" enterkeyhint="next"></label><label>Segundo viajante<input name="n1" value="${esc(n[1] || 'Acompanhante')}" maxlength="40" required autocomplete="off" enterkeyhint="done"></label><button type="submit" class="btn primary">Salvar nomes</button></form></section>` +
+    `<section class="section"><div class="sectionhead"><h2>Dados e backup</h2></div><div class="card"><h3>Cópia de segurança</h3><p class="small muted" style="margin-top:4px">Seus dados ficam só neste navegador. Exporte um arquivo para guardar ou levar a outro aparelho.</p><p class="small muted" id="backupstatus" style="margin-top:6px">${esc(backupStatus())}</p><div class="row wrap" style="margin-top:12px">${btn(ico('download') + ' Exportar backup', 'export', 'primary')}${btn(ico('upload') + ' Importar', 'import')}</div></div>` +
+    (S.snapshot ? `<div class="card" id="recovery" style="margin-top:10px"><h3>Recuperação</h3><p class="small muted" style="margin:4px 0 12px">Cópia dos dados de antes da atualização de formato (viagens e fotos, valores originais), importável também na versão anterior. O formato da versão anterior é uma exportação parcial: não guarda previsões, divisões, acertos nem categorias.</p><div class="row wrap">${btn('Cópia anterior à atualização', 'exportPre', 'sm')}${btn('Formato da versão anterior (parcial)', 'exportLegacy', 'sm')}</div></div>` : '') +
+    (issues?.total ? `<div class="note warn" id="dataissues">A atualização encontrou ${plural(issues.total, 'valor financeiro inválido', 'valores financeiros inválidos')} nos dados antigos. Eles foram preservados para revisão (não viraram zero) e aparecem marcados em Finanças.${reviewTrips().length ? `<div class="row wrap" style="margin-top:8px">${reviewTrips().map(t => btn('Revisar ' + esc(t.title), 'reviewFinance', 'sm', { id: t.id })).join('')}</div>` : ''}</div>` : '') +
+    backupNote() + `</section>` + installRow() +
+    `<section class="section"><div class="sectionhead"><h2>ATLAS Connect</h2></div><div class="card"><p class="small muted">Recurso opcional: gera um texto com o contexto da viagem para você colar no ChatGPT e traz as sugestões de volta. Nada é enviado automaticamente.</p><div class="row wrap" style="margin-top:12px">${btn(ico('chat') + ' Planejar com ChatGPT', 'connect', 'sm')}${btn('Colar resposta', 'importSuggestions', 'sm')}</div></div></section>` +
+    `<section class="section"><div class="sectionhead"><h2>Sobre</h2></div><div class="card small muted"><p>ATLAS ${esc(document.querySelector('meta[name="atlas-version"]')?.content || '')} · sem conta, sem servidor, sem assinatura.</p><p style="margin-top:4px">Banco de dados local: <b>${esc(cfg.name || '—')}</b>${cfg.env === 'homolog' ? ' (homologação)' : ''}.</p></div></section>` +
+    `<section class="section"><div class="sectionhead"><h2>Créditos e licenças</h2></div><div class="card small muted credits">${CREDITS.map(([t, d, u]) => `<p><b>${esc(t)}</b>: ${u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(d)}</a>` : esc(d)}</p>`).join('')}</div></section>`;
+}
+
+function filteredPlaces(x) {
+  const q = normText(S.search);
+  return x.places.filter(p => (S.filter === 'all' || (S.filter === 'free' && p.cost === 0) || (S.filter === 'connect' && p.origin === 'connect') || p.cat === S.filter) && (!q || normText(`${p.title} ${p.note} ${p.place}`).includes(q)));
+}
+const priceLabel = p => (p.cost > 0 ? money(p.cost, p.currency) + '/pessoa' : p.cost === 0 ? 'Sem ingresso previsto' : 'Preço a confirmar');
+const duration = m => (m ? (m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? String(m % 60).padStart(2, '0') : ''}` : `${m} min`) : '');
+const ORIGIN_LABEL = { connect: 'Recebida do ChatGPT', json: 'Importada por JSON', manual: 'Adicionada por você', discovery: 'Encontrada no Explorar' };
+function placesHtml(x, ps) {
+  const inRoute = new Set(allItems(x).map(i => i.fromPlaceId).filter(Boolean));
+  const empty = x.places.length ? 'Nenhum lugar encontrado com esse filtro.' : 'Nenhum lugar salvo ainda. Toque em ＋ Lugar: basta o nome ou um link do Google Maps.';
+  const link = (u, l) => (u ? `<a class="small" target="_blank" rel="noopener noreferrer" href="${esc(u)}">${l} ↗</a>` : '');
+  return ps.map(p => {
+    const meta = [duration(p.durationMin) && '⏱ ' + duration(p.durationMin), p.suggestedTime && 'Sugerido: ' + p.suggestedTime].filter(Boolean).join(' · ');
+    const src = [ORIGIN_LABEL[p.origin], p.source && 'Fonte: ' + p.source, p.verifiedAt && 'verificado em ' + fmtFull(p.verifiedAt)].filter(Boolean).join(' · ');
+    const inR = inRoute.has(p.id);
+    return `<article class="place"><div class="row between"><span class="pill">${CATEGORIES[p.cat][0]}</span>${inR ? '<span class="pill">✓ No roteiro</span>' : ''}</div><h3>${esc(p.title)}</h3>${p.note || p.place ? `<p>${esc(p.note || p.place)}</p>` : ''}${meta ? `<div class="small muted">${esc(meta)}</div>` : ''}<div class="row between"><b class="small">${priceLabel(p)}</b><a class="iconbtn" href="${esc(itemLink(p) || maplink(p.title + ' ' + (x.city || x.title)))}" target="_blank" rel="noopener noreferrer" aria-label="Abrir ${esc(p.title)} no mapa">${ico('pin')}</a></div><div class="placesrc">${esc(src)}${p.infoUrl || p.ticketUrl ? ' ' : ''}${link(p.infoUrl, 'Info')} ${link(p.ticketUrl, 'Ingressos')}</div><div class="actions">${btn(inR ? '＋ Adicionar de novo' : '＋ Adicionar ao roteiro', 'addToItinerary', inR ? 'sm' : 'sm primary', { id: p.id })}${btn('Editar', 'editPlace', 'sm ghost', { id: p.id })}</div></article>`;
+  }).join('') || `<div class="empty"><p>${empty}</p></div>`;
+}
+function renderPlaces() {
+  const x = trip();
+  if (x && $('placesgrid')) { $('placesgrid').innerHTML = placesHtml(x, filteredPlaces(x)); }
+}
+/** Sugestões da viagem ativa (lugares cadastrados por você, importados ou recebidos do ChatGPT) — dentro de Explorar › Salvos. */
+function tripPlaces(x) {
+  const city = x.city || x.title;
+  return `<div class="row wrap" style="margin-bottom:10px"><label class="search grow">${ico('search')}<span class="sr">Buscar</span><input type="search" placeholder="Buscar nas sugestões da viagem" value="${esc(S.search)}" data-on="search" aria-label="Buscar lugar" enterkeyhint="search" autocomplete="off"></label>${btn(ico('plus') + ' Lugar', 'newPlace', 'primary')}</div>` +
+    `<div class="row wrap" style="margin:0 0 14px"><select class="selectpill" data-on="filter" aria-label="Filtrar categoria"><option value="all">Todas as categorias</option><option value="free" ${S.filter === 'free' ? 'selected' : ''}>Gratuitos / sem ingresso</option><option value="connect" ${S.filter === 'connect' ? 'selected' : ''}>Recebidas do ChatGPT</option>${categories.map(([k, v]) => `<option value="${k}" ${S.filter === k ? 'selected' : ''}>${v}</option>`).join('')}</select>${btn('Importar lista', 'importSuggestions', 'sm ghost')}</div>` +
+    `<div id="placesgrid" class="placelist">${placesHtml(x, filteredPlaces(x))}</div>` +
+    `<details class="section card"><summary>Outras formas de encontrar lugares</summary><p class="small muted" style="margin:6px 0 12px">Pesquisa no Google Maps (fora do app) ou planejamento opcional com o ChatGPT (texto copiado e colado; nada é enviado automaticamente).</p><div class="row wrap"><a class="btn sm" target="_blank" rel="noopener noreferrer" href="${esc(maplink('atrações ' + city))}">Atrações no Google Maps ↗</a>${btn(ico('chat') + ' Planejar com ChatGPT', 'connect', 'sm')}${btn('Colar resposta', 'importSuggestions', 'sm')}</div></details>`;
+}
+
+// ---------------- telas da viagem ----------------
 function planNote(x) {
   if (isPast(x)) return '';
   if (!x.start) return 'Datas a definir. As atividades ficam em “Sem dia” até você escolher as datas.';
   const empty = dates(x.start, x.end).filter(d => !(x.days[d] || []).length).length;
   return empty ? `${plural(empty, 'dia ainda sem atividades', 'dias ainda sem atividades')}.` : 'Todos os dias têm atividades planejadas.';
 }
-function itinerary(x) {
-  const key = currentKey(), es = getList(x, key), done = es.filter(e => e.status === 'done').length;
-  const next = es.find(e => e.status !== 'done');
+function overview(x) {
+  const f = summarize(x), all = allItems(x), done = all.filter(e => e.status === 'done').length, note = planNote(x);
   const stayLink = x.stay && !/a (confirmar|definir)/i.test(x.stay) ? mapAnchor({ place: x.stay }) : '';
-  const timeline = es.map((e, i) => `<div class="event"><div class="time">${esc(e.time || 'Livre')}</div><div class="eventbody"><div class="eventcard ${e.status === 'done' ? 'done' : ''}"><button type="button" class="check ${e.status === 'done' ? 'done' : ''}" aria-label="Alternar conclusão" data-act="toggleDone" ${data({ id: e.id })}>${e.status === 'done' ? '✓' : ''}</button><div class="grow"><div class="eyebrow" style="margin-bottom:4px">${CATEGORIES[e.cat][0]}</div><h3>${esc(e.title)}</h3><p>${esc(e.note || e.place || 'Horário flexível')}</p><div class="actions">${mapAnchor(e)}${e.cost ? `<span class="pill">${money(e.cost)}/pessoa</span>` : ''}<button type="button" class="btn sm" data-act="editEvent" ${data({ id: e.id })}>Editar</button><button type="button" class="btn sm" title="Mover para cima" data-act="move" ${data({ id: e.id, d: -1 })} ${i === 0 ? 'disabled' : ''}>${ico('up')}</button><button type="button" class="btn sm" title="Mover para baixo" data-act="move" ${data({ id: e.id, d: 1 })} ${i === es.length - 1 ? 'disabled' : ''}>${ico('down')}</button></div></div></div></div></div>`).join('');
-  const note = planNote(x);
-  return head(x, 'Seu roteiro.', 'Organize os dias no seu ritmo.', btn('＋ Atividade', 'addEvent', 'primary')) +
-    `<div class="split"><div>${dayTabs(x)}<div class="row between" style="margin:0 0 14px"><span class="muted small">${es.length} atividades · ${done} concluídas</span><span class="row" style="gap:6px">${btn(ico('chat') + ' ChatGPT', 'connect', 'sm')}${btn('Ver rota ' + ico('arrow'), 'go', 'sm', { v: 'map' })}</span></div>${es.length ? `<div class="timeline">${timeline}</div>` : `<div class="empty"><h3>Um dia em aberto.</h3><p class="small muted">Adicione suas próprias ideias ou explore sugestões.</p><div class="row wrap" style="justify-content:center">${btn('Adicionar', 'addEvent', 'primary')}${btn('Explorar', 'go', '', { v: 'explore' })}</div></div>`}</div>` +
-    `<div><div class="panel"><div class="eyebrow">Seu dia</div><h2 style="margin:8px 0">${done}/${es.length} concluídas</h2><div class="progress"><span style="width:${es.length ? (done / es.length) * 100 : 0}%"></span></div><p class="small muted" style="margin-top:10px">${next ? 'Próxima atividade: ' + esc(next.title) : 'Nenhuma atividade pendente.'}</p></div>` +
-    `<div class="panel" style="margin-top:12px"><div class="row between"><div class="eyebrow">Informações da viagem</div><button type="button" class="iconbtn" title="Editar viagem" data-act="editTrip" ${data({ id: x.id })}>${ico('edit')}</button></div><h3 style="margin:12px 0 5px">${ico('bed')} Hospedagem</h3><p class="small muted break">${esc(x.stay || 'A definir')}</p>${stayLink}${x.notes ? `<p style="margin-top:12px" class="small muted break">${esc(x.notes)}</p>` : ''}</div>${note ? `<div class="note">${esc(note)}</div>` : ''}</div></div>`;
+  const n = nextActivity(x);
+  const td = travelDay(x, todayISO());
+  const travelCard = td.phase === 'during'
+    ? `<button type="button" class="card travelcta" ${data({ act: 'openTravel', id: x.id })}><span class="tile">${ico('nav')}</span><span class="grow"><strong class="cardtitle">Modo viagem</strong><span class="small muted">Dia ${td.index} de ${td.total} — próxima atividade, gastos de hoje e ações rápidas</span></span>${CHEV}</button>`
+    : `<div class="row wrap" style="margin-bottom:12px">${btn(ico('nav') + ' Abrir modo viagem', 'openTravel', 'sm ghost', { id: x.id })}</div>`;
+  return tripTop(x) + travelCard +
+    `<div class="quickgrid">${quick('plus', 'Atividade', 'addEvent')}${quick('wallet', 'Registrar gasto', 'newExpense')}${quick('camera', 'Memória', 'newMemory')}</div>` +
+    (n ? `<div class="section">${nextCard(x, n)}</div>` : '') +
+    `<section class="section"><div class="sectionhead"><h2>Roteiro</h2>${btn('Abrir ' + ico('chev'), 'go', 'sm ghost', { v: 'itinerary' })}</div><div class="card"><div class="row between"><div><div class="stat">${all.length}</div><div class="small muted">${all.length === 1 ? 'atividade' : 'atividades'} · ${plural(done, 'concluída', 'concluídas')}</div></div>${btn(ico('map') + ' Mapa', 'go', 'sm soft', { v: 'map' })}</div>${note ? `<p class="small muted" style="margin-top:8px">${esc(note)}</p>` : ''}</div></section>` +
+    `<section class="section"><div class="sectionhead"><h2>Finanças</h2>${btn('Abrir ' + ico('chev'), 'go', 'sm ghost', { v: 'expenses' })}</div>${f.budget === null ? `<div class="card"><div class="eyebrow">Orçamento do grupo</div><h3 style="margin:6px 0 2px">A definir</h3><p class="small muted">${f.paid ? formatCents(f.paid) + ' pagos até agora.' : 'Nenhum gasto registrado.'}</p><div class="row wrap" style="margin-top:12px">${btn('Definir orçamento', 'editTrip', 'sm', { id: x.id })}</div></div>` : finCompact(x, false)}</section>` +
+    `<section class="section"><div class="sectionhead"><h2>Informações</h2><button type="button" class="iconbtn" aria-label="Editar viagem" ${data({ act: 'editTrip', id: x.id })}>${ico('edit')}</button></div><div class="card"><div class="row" style="align-items:flex-start">${ico('bed')}<div class="grow"><b>Hospedagem</b><p class="small muted break">${esc(x.stay || 'A definir')}</p>${stayLink ? `<div style="margin-top:6px">${stayLink}</div>` : ''}</div></div>${x.city ? `<div class="row" style="margin-top:12px">${ico('pin')}<span class="small break">${esc(x.city)}</span></div>` : ''}<div class="row" style="margin-top:12px">${ico('users')}<span class="small break">${esc(x.travelers.map(p => p.name).join(', '))}</span></div>${x.notes ? `<p class="small muted break" style="margin-top:12px">${esc(x.notes)}</p>` : ''}</div></section>`;
+}
+function dayStrip(x) {
+  const cur = currentKey();
+  return `<div class="days" role="tablist" aria-label="Dias da viagem">${dayKeys(x).map(k => {
+    const on = cur === k;
+    if (k === 'none') return `<button type="button" role="tab" aria-selected="${on}" class="day ${on ? 'active' : ''}" data-act="day" data-d="none">Sem dia<b>·</b></button>`;
+    const d = parseDate(k), has = (x.days[k] || []).length;
+    return `<button type="button" role="tab" aria-selected="${on}" class="day ${on ? 'active' : ''}" data-act="day" data-d="${k}" aria-label="${esc(dayName(k))}, ${fmt(k)}">${esc(d.toLocaleDateString('pt-BR', { weekday: 'short' }).replace('.', ''))}<b>${d.getDate()}</b>${has ? '<span class="dot"></span>' : ''}</button>`;
+  }).join('')}</div>`;
+}
+const viewSeg = active => `<div class="seg" role="group" aria-label="Visualização do roteiro"><button type="button" class="${active === 'list' ? 'active' : ''}" ${active === 'list' ? 'aria-pressed="true"' : 'data-act="go" data-v="itinerary" aria-pressed="false"'}>Lista</button><button type="button" class="${active === 'map' ? 'active' : ''}" ${active === 'map' ? 'aria-pressed="true"' : 'data-act="go" data-v="map" aria-pressed="false"'}>Mapa</button></div>`;
+function eventRow(e, i, n) {
+  const done = e.status === 'done';
+  return `<div class="event"><div class="time">${esc(e.time || 'Livre')}</div><div class="eventcard ${done ? 'done' : ''}"><button type="button" class="check ${done ? 'done' : ''}" ${data({ act: 'toggleDone', id: e.id })} aria-pressed="${done}" aria-label="${done ? 'Reabrir' : 'Concluir'}: ${esc(e.title)}"><span>${done ? ico('check') : ''}</span></button><button type="button" class="eventmain" ${data({ act: 'eventDetail', id: e.id })} aria-label="Detalhes: ${esc(e.title)}"><span class="grow"><strong class="cardtitle">${esc(e.title)}</strong><small>${esc(e.place || CATEGORIES[e.cat][0])}${e.cost ? ' · ' + money(e.cost) + '/pessoa' : ''}</small></span></button>${S.reorder ? `<span class="reorder"><button type="button" class="iconbtn" ${data({ act: 'move', id: e.id, d: -1 })} aria-label="Mover ${esc(e.title)} para cima" ${i === 0 ? 'disabled' : ''}>${ico('up')}</button><button type="button" class="iconbtn" ${data({ act: 'move', id: e.id, d: 1 })} aria-label="Mover ${esc(e.title)} para baixo" ${i === n - 1 ? 'disabled' : ''}>${ico('down')}</button></span>` : ''}</div></div>`;
+}
+function itinerary(x) {
+  const key = currentKey(), es = getList(x, key), done = es.filter(e => e.status === 'done').length, note = planNote(x);
+  return tripTop(x) + dayStrip(x) +
+    `<div class="toolbar">${viewSeg('list')}${btn(ico('plus') + ' Atividade', 'addEvent', 'sm primary')}<span class="grow"></span>${es.length > 1 ? `<button type="button" class="btn sm ${S.reorder ? 'soft' : 'ghost'}" data-act="reorder" aria-pressed="${S.reorder}">${ico('sort')} ${S.reorder ? 'Pronto' : 'Reordenar'}</button>` : ''}</div><p class="small muted daysummary">${plural(es.length, 'atividade', 'atividades')} · ${done} concluída${done === 1 ? '' : 's'}</p>` +
+    (es.length ? `<div class="timeline">${es.map((e, i) => eventRow(e, i, es.length)).join('')}</div>` : `<div class="empty"><h3>${key === 'none' ? 'Nada sem dia definido.' : 'Um dia em aberto.'}</h3><p>Adicione uma atividade ou escolha um lugar salvo.</p><div class="row wrap">${btn(ico('plus') + ' Adicionar', 'addEvent', 'primary')}${btn('Lugares salvos', 'openSaved', '')}</div></div>`) +
+    (es.length ? `<div class="addrow">${btn(ico('plus') + ' Adicionar atividade', 'addEvent', 'soft full')}</div>` : '') +
+    (note ? `<div class="note">${esc(note)}</div>` : '');
+}
+/** Detalhes da atividade (painel): concluir, como chegar, mover, editar e excluir. */
+function eventDetail(id) {
+  const x = trip(), key = currentKey(), list = getList(x, key), i = list.findIndex(e => e.id === id), e = list[i];
+  if (!e) return;
+  const link = itemLink(e), done = e.status === 'done';
+  const line = (icon, text) => (text ? `<div class="row">${ico(icon)}<span class="grow break">${esc(text)}</span></div>` : '');
+  const body = `<div class="detailmeta">${line('clock', `${e.time || 'Sem horário'} · ${key === 'none' ? 'Sem dia definido' : `${dayName(key)}, ${fmt(key)}`}`)}${line(CATEGORIES[e.cat][1], CATEGORIES[e.cat][0] + (done ? ' · concluída' : ''))}${line('pin', e.place)}${e.cost ? line('wallet', money(e.cost) + ' por pessoa (estimativa)') : ''}${e.durationMin ? line('clock', 'Duração: ' + duration(e.durationMin)) : ''}</div>` +
+    (e.note ? `<p class="break small" style="white-space:pre-line">${esc(e.note)}</p>` : '') +
+    `<div class="row wrap">${link ? `<a class="btn" target="_blank" rel="noopener noreferrer" href="${esc(link)}">${ico('nav')} Como chegar</a>` : ''}${e.infoUrl ? `<a class="btn sm ghost" target="_blank" rel="noopener noreferrer" href="${esc(e.infoUrl)}">Info ↗</a>` : ''}${e.ticketUrl ? `<a class="btn sm ghost" target="_blank" rel="noopener noreferrer" href="${esc(e.ticketUrl)}">Ingressos ↗</a>` : ''}</div>` +
+    finLinkRow(x, e) +
+    `<div class="row wrap"><button type="button" class="btn sm" ${data({ act: 'move', id, d: -1 })} ${i === 0 ? 'disabled' : ''}>${ico('up')} Subir</button><button type="button" class="btn sm" ${data({ act: 'move', id, d: 1 })} ${i === list.length - 1 ? 'disabled' : ''}>${ico('down')} Descer</button>${btn(ico('edit') + ' Editar', 'editEvent', 'sm', { id })}</div>`;
+  modal(esc(e.title), body, async () => { await toggleDone(id); return done ? 'Atividade reaberta.' : 'Atividade concluída.'; },
+    { submitLabel: done ? 'Reabrir' : 'Concluir', cancelLabel: 'Fechar', kind: 'event', after: render, extra: `<button type="button" class="btn danger" ${data({ act: 'deleteEvent', id })}>Excluir</button>` });
+}
+
+/** Gasto ligado à atividade: abre o existente (sem duplicar) ou oferece registrar/prever. */
+function finLinkRow(x, e) {
+  const linked = x.expenses.filter(q => q.activityId === e.id);
+  const list = linked.length ? `<div class="card soft"><div class="eyebrow">Despesas vinculadas (${linked.length})</div>${linked.map(q => `<div class="row between linkedexp"><span class="small grow break"><b>${esc(q.title)}</b> · ${q.invalidAmount ? 'valor inválido' : formatCents(q.cents)} · ${q.status === 'paid' ? 'pago' : 'previsto'}</span>${btn('Ver', 'expenseDetail', 'sm ghost', { id: q.id })}</div>`).join('')}</div>` : '';
+  const more = linked.length ? ' outro' : '';
+  return list + `<div class="row wrap">${btn(ico('wallet') + ' Registrar' + more + ' gasto', 'expFromActivity', 'sm soft', { id: e.id, mode: 'paid' })}${btn(ico('clock') + ' Prever' + more + ' gasto', 'expFromActivity', 'sm', { id: e.id, mode: 'planned' })}</div>`;
 }
 
 /** Sugestões que ainda não estão no roteiro. */
@@ -240,60 +486,43 @@ function pendingPlaces(x) {
 function mapView(x) {
   const stops = routeStops(getList(x, currentKey())), chunks = routeChunks(stops);
   const pend = pendingPlaces(x), pendNoCoords = pend.filter(p => !hasCoordsItem(p));
-  return head(x, 'Mapa &amp; rotas.', 'Veja as paradas e abra o caminho no Google Maps.') + dayTabs(x) +
-    `<div class="split"><div><div class="mapcanvas"><div class="mapfallback" id="fallback">${ico('map')}<h3>Mapa do seu dia</h3><p class="small muted">O mapa online usa coordenadas cadastradas. As demais paradas podem ser abertas diretamente no Google Maps.</p></div><div id="leafmap" class="hidden"></div></div>` +
+  return tripTop(x) + dayStrip(x) + `<div class="toolbar">${viewSeg('map')}<span class="grow"></span>${btn(ico('locate') + ' Minha localização', 'locate', 'sm ghost')}</div>` +
+    `<div class="mapcanvas"><div class="mapfallback" id="fallback">${ico('map')}<h3>Mapa do dia</h3><p class="small muted">O mapa usa as coordenadas cadastradas. As demais paradas abrem direto no Google Maps.</p></div><div id="leafmap" class="hidden"></div></div>` +
     (isOnline() ? '' : '<div class="note" id="mapoffline">Sem conexão: o fundo do mapa não carrega offline. A lista de paradas continua disponível; rotas e links do Google Maps precisam de internet.</div>') +
-    `<div class="row wrap maptools"><label class="small row" style="gap:8px"><input type="checkbox" data-on="showplaces" ${S.showPlaces ? 'checked' : ''}> Mostrar sugestões no mapa</label>${btn(ico('locate') + ' Minha localização', 'locate', 'sm')}</div>` +
-    `<div class="note">Pinos: atividades do dia. Círculos laranja: sugestões ainda fora do roteiro. A linha tracejada é a <b>sequência planejada</b> (linha reta), não uma rota por ruas — use o Google Maps para navegar. Só destinos com coordenadas aparecem no mapa; os demais estão na lista. Coordenadas aproximadas.</div></div>` +
-    `<div class="panel"><div class="eyebrow">Sequência planejada</div><h2 style="margin:7px 0">${stops.length} paradas</h2><div class="maplist">${stops.map((e, i) => `<div class="routeitem"><span class="number">${i + 1}</span><div class="grow"><b>${esc(e.title)}</b><div class="small muted break">${esc(itemQuery(e))}${hasCoordsItem(e) ? '' : ' · <i>sem coordenadas</i>'}</div></div>${mapAnchor(e, '↗')}</div>`).join('') || '<p class="muted small">Adicione destinos com endereço no roteiro.</p>'}</div>` +
-    chunks.map((part, i) => `<div class="row wrap" style="margin-top:8px"><a class="btn primary" target="_blank" rel="noopener noreferrer" href="${esc(routeURL(part))}">${ico('route')} ${chunks.length > 1 ? 'Trecho ' + (i + 1) : 'Abrir rota de carro'}</a><a class="btn sm" target="_blank" rel="noopener noreferrer" href="${esc(routeURL(part, 'walking'))}">A pé ↗</a></div>`).join('') +
-    (pendNoCoords.length ? `<div class="section"><div class="eyebrow">Sugestões sem coordenadas</div><div class="maplist">${pendNoCoords.map(p => `<div class="routeitem"><div class="grow"><b>${esc(p.title)}</b><div class="small muted break">${esc(p.place || 'Local a confirmar')}</div></div>${mapAnchor(itemLink(p) ? p : { place: p.title + ' ' + (x.city || x.title) }, '↗')}</div>`).join('')}</div></div>` : '') + '</div></div>';
-}
-
-function filteredPlaces(x) {
-  const q = normText(S.search);
-  return x.places.filter(p => (S.filter === 'all' || (S.filter === 'free' && p.cost === 0) || (S.filter === 'connect' && p.origin === 'connect') || p.cat === S.filter) && (!q || normText(`${p.title} ${p.note} ${p.place}`).includes(q)));
-}
-const priceLabel = p => (p.cost > 0 ? money(p.cost, p.currency) + '/pessoa' : p.cost === 0 ? 'Sem ingresso previsto' : 'Preço a confirmar');
-const duration = m => (m ? (m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? String(m % 60).padStart(2, '0') : ''}` : `${m} min`) : '');
-const ORIGIN_LABEL = { connect: 'Recebida do ChatGPT', json: 'Importada por JSON', manual: 'Adicionada por você' };
-function placesHtml(x, ps) {
-  const inRoute = new Set(allItems(x).map(i => i.fromPlaceId).filter(Boolean));
-  const empty = x.places.length ? 'Nenhuma sugestão encontrada.' : 'Nenhuma sugestão ainda. Toque em ＋ Sugestão: basta o nome ou um link do Google Maps.';
-  const link = (u, l) => (u ? `<a class="small" target="_blank" rel="noopener noreferrer" href="${esc(u)}">${l} ↗</a>` : '');
-  return ps.map(p => {
-    const meta = [duration(p.durationMin) && '⏱ ' + duration(p.durationMin), p.suggestedTime && 'Sugerido: ' + p.suggestedTime].filter(Boolean).join(' · ');
-    const src = [ORIGIN_LABEL[p.origin], p.source && 'Fonte: ' + p.source, p.verifiedAt && 'verificado em ' + fmtFull(p.verifiedAt)].filter(Boolean).join(' · ');
-    return `<article class="panel place"><div class="placecover ${esc(p.cat)}">${ico(CATEGORIES[p.cat][1])}<span class="pill">${CATEGORIES[p.cat][0]}</span></div><div class="placebody"><h3>${esc(p.title)}</h3><p>${esc(p.note || p.place)}</p>${meta ? `<div class="small muted">${esc(meta)}</div>` : ''}<div class="row between"><b class="small">${priceLabel(p)}</b><a href="${esc(itemLink(p) || maplink(p.title + ' ' + (x.city || x.title)))}" target="_blank" rel="noopener noreferrer" title="Abrir no mapa">${ico('pin')}</a></div><div class="small muted placesrc">${esc(src)}${p.infoUrl || p.ticketUrl ? ' ' : ''}${link(p.infoUrl, 'Info')} ${link(p.ticketUrl, 'Ingressos')}</div>${inRoute.has(p.id) ? '<span class="pill">✓ No roteiro</span>' : ''}${btn(inRoute.has(p.id) ? '＋ Adicionar de novo' : '＋ Adicionar ao roteiro', 'addToItinerary', inRoute.has(p.id) ? '' : 'primary', { id: p.id })}${btn('Editar', 'editPlace', 'sm', { id: p.id })}</div></article>`;
-  }).join('') || `<div class="empty"><p class="muted">${empty}</p></div>`;
-}
-function renderPlaces() {
-  const x = trip();
-  if (x && $('placesgrid')) { $('placesgrid').innerHTML = placesHtml(x, filteredPlaces(x)); }
-}
-function explore(x) {
-  const city = x.city || x.title;
-  return head(x, 'Descubra lugares.', 'Ideias para transformar o tempo livre em experiências.', btn('＋ Sugestão', 'newPlace', 'primary')) +
-    `<div class="row wrap" style="margin-bottom:15px"><input class="filter grow" style="width:auto;min-width:140px" placeholder="Buscar experiências..." value="${esc(S.search)}" data-on="search" aria-label="Buscar"><select class="filter" style="width:auto" data-on="filter" aria-label="Filtrar categoria"><option value="all">Todas as categorias</option><option value="free" ${S.filter === 'free' ? 'selected' : ''}>Gratuitos / sem ingresso</option><option value="connect" ${S.filter === 'connect' ? 'selected' : ''}>Recebidas do ChatGPT</option>${categories.map(([k, v]) => `<option value="${k}" ${S.filter === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>` +
-    `<div class="note">Sugestões locais cadastradas manualmente, não resultados ao vivo. Valores são referências; confira horários, disponibilidade e preços antes de sair.</div><div id="placesgrid" class="grid three">${placesHtml(x, filteredPlaces(x))}</div>` +
-    `<div class="section panel"><h3>Quer descobrir mais?</h3><p class="muted small" style="margin:7px 0 12px">Pesquise perto da cidade e adicione os lugares que encontrar.</p><div class="row wrap"><a class="btn" target="_blank" rel="noopener noreferrer" href="${esc(maplink('atrações ' + city))}">Atrações ↗</a><a class="btn" target="_blank" rel="noopener noreferrer" href="${esc(maplink('restaurantes ' + city))}">Restaurantes ↗</a>${btn('Importar sugestões', 'importSuggestions')}</div></div>` +
-    `<div class="section panel"><h3>${ico('chat')} Planejar com ChatGPT</h3><p class="muted small" style="margin:7px 0 12px">Gere um texto com o contexto da viagem, converse no ChatGPT e traga as sugestões de volta com um toque.</p><div class="row wrap">${btn('Planejar com ChatGPT', 'connect', 'primary')}${btn('Colar resposta', 'importSuggestions')}</div></div>`;
-}
-
-function expenses(x) {
-  const sum = x.expenses.reduce((s, e) => s + e.value, 0), planned = allItems(x).reduce((s, e) => s + Number(e.cost || 0), 0) * x.people;
-  return head(x, 'Gastos.', 'Controle o orçamento sem transformar a viagem em uma planilha.', btn('＋ Despesa', 'newExpense', 'primary')) +
-    `<div class="grid three"><div class="panel"><div class="eyebrow">Orçamento da viagem</div><div class="stat" style="margin-top:8px">${x.budget ? money(x.budget) : 'A definir'}</div>${btn('Editar orçamento', 'editTrip', 'sm', { id: x.id })}</div><div class="panel"><div class="eyebrow">Gasto registrado</div><div class="stat" style="margin-top:8px">${money(sum)}</div><p class="muted small">${money(sum / x.people)} por pessoa (média)</p></div><div class="panel fullmobile"><div class="eyebrow">Saldo do orçamento</div><div class="stat" style="margin-top:8px">${x.budget ? money(x.budget - sum) : '—'}</div><div class="progress"><span style="width:${x.budget ? Math.min(100, (sum / x.budget) * 100) : 0}%"></span></div></div></div>` +
-    `<section class="section panel"><div class="row between"><h2>Despesas realizadas</h2><span class="pill">${x.expenses.length} registros</span></div>${x.expenses.map(e => `<div class="moneyrow row"><div class="grow"><b>${esc(e.title)}</b><div class="small muted">${e.date ? fmt(e.date) + ' · ' : ''}${esc(e.payer)}</div></div><b>${money(e.value)}</b><button type="button" class="iconbtn" title="Editar despesa" data-act="editExpense" ${data({ id: e.id })}>${ico('edit')}</button><button type="button" class="iconbtn" title="Excluir despesa" data-act="deleteExpense" ${data({ id: e.id })}>${ico('trash')}</button></div>`).join('') || '<p class="muted" style="margin-top:14px">Nenhuma despesa registrada.</p>'}<div class="note">Estimativa dos valores cadastrados no roteiro: ${money(planned)} para ${x.people} pessoa(s). Não inclui custos sem valor informado.</div></section>`;
+    `<div class="row wrap maptools"><label class="checkrow small"><input type="checkbox" data-on="showplaces" ${S.showPlaces ? 'checked' : ''}> Mostrar lugares salvos no mapa</label></div>` +
+    `<div class="note">Pinos: atividades do dia. Círculos laranja: lugares salvos ainda fora do roteiro. A linha tracejada é a <b>sequência planejada</b> (linha reta), não uma rota por ruas — use o Google Maps para navegar. Coordenadas aproximadas.</div>` +
+    `<section class="section card"><div class="eyebrow">Sequência planejada</div><h2 style="margin:6px 0">${plural(stops.length, 'parada', 'paradas')}</h2><div class="maplist">${stops.map((e, i) => `<div class="routeitem"><span class="number">${i + 1}</span><div class="grow"><b class="break">${esc(e.title)}</b><div class="small muted break">${esc(itemQuery(e))}${hasCoordsItem(e) ? '' : ' · <i>sem coordenadas</i>'}</div></div>${mapAnchor(e, '↗')}</div>`).join('') || '<p class="muted small">Adicione atividades com endereço no roteiro.</p>'}</div>` +
+    chunks.map((part, i) => `<div class="row wrap" style="margin-top:10px"><a class="btn primary" target="_blank" rel="noopener noreferrer" href="${esc(routeURL(part))}">${ico('route')} ${chunks.length > 1 ? 'Trecho ' + (i + 1) : 'Abrir rota de carro'}</a><a class="btn sm" target="_blank" rel="noopener noreferrer" href="${esc(routeURL(part, 'walking'))}">A pé ↗</a></div>`).join('') +
+    (pendNoCoords.length ? `<div class="section"><div class="eyebrow">Sugestões sem coordenadas</div><div class="maplist">${pendNoCoords.map(p => `<div class="routeitem"><div class="grow"><b class="break">${esc(p.title)}</b><div class="small muted break">${esc(p.place || 'Local a confirmar')}</div></div>${mapAnchor(itemLink(p) ? p : { place: p.title + ' ' + (x.city || x.title) }, '↗')}</div>`).join('')}</div></div>` : '') + '</section>';
 }
 
 function memories(x) {
-  return head(x, 'Memórias.', 'Guarde o que vale a pena lembrar.', btn('＋ Registro', 'newMemory', 'primary')) +
-    `<div class="panel row wrap"><div class="grow"><div class="eyebrow">Álbum de ${esc(x.title)}</div><h2 style="margin:6px 0">${x.memories.length} histórias</h2><p class="small muted">Fotos, avaliações e anotações pessoais.</p></div>${isPast(x) ? '<span class="pill">Viagem realizada</span>' : btn('Marcar viagem realizada', 'finishTrip')}</div>` +
-    `<section class="section"><div class="grid">${x.memories.map(m => `<article class="panel">${m.photoIds.map(id => `<img class="memorypic" alt="Foto da memória" data-photo="${esc(id)}">`).join('')}<div class="eyebrow" style="margin:10px 0 5px">${m.date ? fmtFull(m.date) : 'Sem data'}${m.rating ? ' · ' + '★'.repeat(m.rating) : ''}</div><h3>${esc(m.title)}</h3><p class="muted small break" style="margin:8px 0">${esc(m.note)}</p><div class="row between"><span class="pill">${m.again ? 'Voltaria' : 'Registro pessoal'}</span><button type="button" class="iconbtn" title="Excluir memória" data-act="deleteMemory" ${data({ id: m.id })}>${ico('trash')}</button></div></article>`).join('') || '<div class="empty fullmobile"><h3>As melhores partes ainda estão por vir.</h3><p class="small muted">Registre uma lembrança de qualquer viagem.</p></div>'}</div></section>`;
+  return tripTop(x) +
+    `<div class="card row wrap"><div class="grow"><div class="eyebrow">Álbum</div><h2 style="margin:4px 0">${plural(x.memories.length, 'memória', 'memórias')}</h2><p class="small muted">Fotos, avaliações e anotações.</p></div>${btn(ico('plus') + ' Memória', 'newMemory', 'primary')}</div>` +
+    `<div class="row wrap" style="margin-top:10px">${isPast(x) ? '<span class="pill">Viagem realizada</span>' : btn('Marcar viagem como realizada', 'finishTrip', 'sm ghost')}</div>` +
+    `<section class="section"><div class="gallery">${x.memories.map(m => `<article class="card">${m.photoIds.map(id => `<img class="memorypic" alt="Foto: ${esc(m.title)}" data-photo="${esc(id)}">`).join('')}<div class="eyebrow">${m.date ? fmtFull(m.date) : 'Sem data'}${m.rating ? ' · ' + '★'.repeat(m.rating) : ''}</div><h3 style="margin:6px 0" class="break">${esc(m.title)}</h3>${m.note ? `<p class="muted small break">${esc(m.note)}</p>` : ''}<div class="row between" style="margin-top:8px"><span class="pill">${m.again ? 'Voltaria' : 'Registro pessoal'}</span><button type="button" class="iconbtn" aria-label="Excluir memória ${esc(m.title)}" ${data({ act: 'deleteMemory', id: m.id })}>${ico('trash')}</button></div></article>`).join('') || `<div class="empty"><h3>Nenhuma memória ainda.</h3><p>Guarde uma foto, uma nota ou uma avaliação de qualquer momento da viagem.</p><div class="row">${btn(ico('plus') + ' Memória', 'newMemory', 'primary')}</div></div>`}</div></section>`;
 }
 
-const VIEWS = { home, itinerary, map: mapView, explore, expenses, memories };
+/** Opções da viagem (menu ⋯). */
+function tripMenu() {
+  const x = trip();
+  if (!x) return;
+  const item = (icon, label, act, d = {}, cls = '') => `<button type="button" class="listrow ${cls}" ${data({ act, ...d })}><span class="tile">${ico(icon)}</span><span class="grow"><strong class="cardtitle">${label}</strong></span></button>`;
+  modal(esc(x.title), `<div>${item('edit', 'Editar viagem (datas, viajantes, orçamento)', 'editTrip', { id: x.id })}${item('chat', 'Planejar com ChatGPT', 'connect')}${isPast(x) ? '' : item('check', 'Marcar como realizada', 'finishTrip')}${item('trash', 'Excluir viagem', 'deleteTrip', { id: x.id }, 'neg')}</div>`, async () => false, { submitLabel: '', cancelLabel: 'Fechar', kind: 'menu' });
+}
+
+const FUI = financeUI({ S, trip, mutate, render: (...a) => render(...a), deleteItem: (...a) => deleteItem(...a), tripTop: x => tripTop(x), guard: fn => guard(fn), hydrate: () => hydratePhotos() });
+const TUI = travelUI({ S, trip, CATEGORIES });
+let DISC = null;
+const EXP = exploreUI({
+  S, byId: id => byId(id), trip: () => trip(), mutate, render: (...a) => render(...a), toast, guard: fn => guard(fn), isOnline, store,
+  getDiscovery: () => { if (!DISC) { DISC = browserDiscovery(store.configuredDbName()); DISC.purge().catch(() => {}); } return DISC; },
+  tripPlaces: x => tripPlaces(x), openTrip: (id, v) => openTrip(id, v), saveActive: () => saveActive(), goExplore: () => go('explore'),
+  planFromActivity: (tripId, actId) => { if (byId(tripId)) { S.activeId = tripId; saveActive(); FUI.actions.expFromActivity({ id: actId, mode: 'planned' }); } },
+  touched: () => { S.meta.changes++; store.setMeta('backup', S.meta).catch(() => {}); },
+});
+const ARC = archiveUI({ S, byId: id => byId(id), mutate, render: (...a) => render(...a), createTrip: t => createTrip(t), norm: t => norm(t), isOnline, cover: (t, c) => cover(t, c), hydrate: () => hydratePhotos(), openTrip: (id, v) => openTrip(id, v), toast, saveLibrary: fn => EXP.saveLibrary(fn) });
+const VIEWS = { home, explore: () => EXP.view(), trips, archive: () => ARC.view(), settings, overview, itinerary, map: mapView, expenses: x => FUI.view(x), memories, travel: x => TUI.view(x) };
 
 // ---------------- formulários ----------------
 const defaultDate = (x, allowEmpty = false) => {
@@ -303,19 +532,28 @@ const defaultDate = (x, allowEmpty = false) => {
   return ds.includes(S.day) ? S.day : ds[0];
 };
 
+/** Campos de nome dos viajantes (os nomes digitados são mantidos quando a quantidade muda). */
+function travelerNameFields(names, n) {
+  n = Math.min(12, Math.max(1, Math.round(Number(n)) || 1));
+  return Array.from({ length: n }, (_, i) => field(`Viajante ${i + 1}`, 'tname', names[i] ?? S.travelerNames[i] ?? `Viajante ${i + 1}`, 'text', 'maxlength="40" autocomplete="off"')).join('') +
+    (Number(n) >= 12 ? '<p class="small muted">Os demais viajantes recebem nomes padrão; edite-os depois.</p>' : '');
+}
 function tripModal(past = false, id = '') {
   const x = id ? byId(id) : null;
   const body = field('Destino ou nome da viagem', 'title', x?.title, 'text', 'required maxlength="100" placeholder="Ex.: Lisboa" autocomplete="off"') +
-    `<div class="grid">${field(optional('Ida'), 'start', x?.start, 'date')}${field(optional('Volta'), 'end', x?.end, 'date')}</div>` +
+    `<div class="grid2">${field(optional('Ida'), 'start', x?.start, 'date')}${field(optional('Volta'), 'end', x?.end, 'date')}</div>` +
+    more('Viajantes e orçamento',
+      field('Viajantes', 'people', x?.people || DEFAULT_PEOPLE, 'number', 'min="1" max="100" inputmode="numeric" data-on="peoplecount"') +
+      `<div class="formgrid" id="travelernames">${travelerNameFields(x ? x.travelers.map(p => p.name) : [], x?.people || DEFAULT_PEOPLE)}</div>` +
+      moneyField(optional('Orçamento do grupo (R$)'), 'budget', x?.finance.budgetCents ? centsToInput(x.finance.budgetCents) : '', 'placeholder="Ex.: 1.500,00"'), !!x) +
     more('Mais opções',
       select('Situação', 'status', [['planning', 'Em planejamento'], ['past', 'Já realizada']], x?.status || (past ? 'past' : 'planning')) +
-      `<div class="grid">${field('Viajantes', 'people', x?.people || 1, 'number', 'min="1" max="100"')}${field(optional('Orçamento (R$)'), 'budget', x?.budget || '', 'number', 'min="0" step="0.01"')}</div>` +
       field(optional('Cidade / país'), 'city', x?.city, 'text', 'maxlength="150"') +
       field(optional('Hospedagem / endereço'), 'stay', x?.stay, 'text', 'maxlength="300"') +
       `<label>${optional('Foto de capa')}<input type="file" name="cover" accept="image/*"></label>` +
       (x?.coverPhotoId ? '<label style="display:flex;align-items:center;gap:8px"><input style="width:auto" type="checkbox" name="removeCover"> Remover a foto de capa atual</label>' : '') +
       area(optional('Observações'), 'notes', x?.notes), !!x);
-  modal(x ? 'Editar viagem' : past ? 'Viagem anterior' : 'Nova viagem', body, async f => {
+  modal(x ? 'Editar viagem' : past ? 'Registrar viagem anterior' : 'Nova viagem', body, async f => {
     const title = String(f.get('title') || '').trim().slice(0, 100);
     if (!title) throw new Error('Informe o destino ou o nome da viagem.');
     let start = f.get('start') || null, end = f.get('end') || null;
@@ -324,9 +562,17 @@ function tripModal(past = false, id = '') {
     if (start && (!isValidDate(start) || !isValidDate(end))) throw new Error('Data inválida.');
     if (start && end < start) throw new Error('A volta não pode ser antes da ida.');
     if (start && dates(start, end).at(-1) !== end) throw new Error('O período máximo é de 370 dias.');
+    const people = Math.min(100, Math.max(1, Math.round(Number(f.get('people')) || 1)));
+    const names = f.getAll('tname').map(v => String(v).trim().slice(0, 40));
+    const rawBudget = String(f.get('budget') || '').trim();
+    let budgetCents = null;
+    if (rawBudget) {
+      const b = parseMoney(rawBudget);
+      if (!b.ok) throw new Error('Orçamento: ' + b.message);
+      if (b.cents > 0) budgetCents = b.cents;
+    }
     const vals = {
       title, start, end, status: f.get('status') === 'past' ? 'past' : 'planning',
-      people: Math.min(100, Math.max(1, Math.round(Number(f.get('people')) || 1))), budget: Math.max(0, Number(f.get('budget')) || 0),
       city: String(f.get('city') || '').trim().slice(0, 150), stay: String(f.get('stay') || '').trim().slice(0, 300), notes: String(f.get('notes') || '').trim().slice(0, 2000),
     };
     const file = f.get('cover');
@@ -339,6 +585,9 @@ function tripModal(past = false, id = '') {
       try {
         await mutate(x.id, d => {
           Object.assign(d, vals);
+          setTravelerCount(d, people, S.travelerNames);
+          names.forEach((n, i) => { if (d.travelers[i] && n) renameTraveler(d, d.travelers[i].id, n); });
+          setBudget(d, budgetCents);
           if (cover) d.coverPhotoId = cover.id;
           else if (f.has('removeCover')) d.coverPhotoId = null;
           moved = rebucketDays(d);
@@ -347,7 +596,8 @@ function tripModal(past = false, id = '') {
       if (oldCover && oldCover !== byId(x.id).coverPhotoId) { store.deletePhotos([oldCover]).catch(() => {}); dropPhotoUrls([oldCover]); }
       return moved ? `Viagem salva. ${plural(moved, 'atividade fora das novas datas foi', 'atividades fora das novas datas foram')} para “Sem dia”.` : 'Viagem salva.';
     }
-    const t = normTrip({ ...vals, id: uid() });
+    const t = norm({ ...vals, people, id: uid(), travelers: Array.from({ length: people }, (_, i) => ({ name: names[i] || S.travelerNames[i] || '' })) });
+    setBudget(t, budgetCents);
     if (cover) { cover.tripId = t.id; await store.putPhoto(cover); t.coverPhotoId = cover.id; }
     try { await createTrip(t); } catch (e) { if (cover) store.deletePhotos([cover.id]).catch(() => {}); throw e; }
     S.activeId = t.id; S.day = ''; S.search = ''; S.filter = 'all';
@@ -449,25 +699,6 @@ function suggestModal() {
   }, { after: () => (connect ? openConnect(connect) : render()), submitLabel: 'Importar' });
 }
 
-function expenseModal(id = '') {
-  const x = trip(), old = id ? x.expenses.find(e => e.id === id) : null;
-  const body = field('Valor total (R$)', 'value', old?.value ?? '', 'number', 'required min="0.01" step="0.01" inputmode="decimal"') +
-    field(optional('Descrição'), 'title', old?.title ?? '', 'text', 'maxlength="150" placeholder="Ex.: Almoço"') +
-    more('Mais detalhes', field('Data', 'date', old ? old.date : defaultDate(x), 'date') + select('Quem pagou?', 'payer', [['Eu', 'Eu'], ['Outra pessoa', 'Outra pessoa'], ['Dividido', 'Dividido']], old?.payer || 'Eu'), !!old);
-  modal(old ? 'Editar despesa' : 'Registrar despesa', body, async f => {
-    const value = Number(f.get('value'));
-    if (!(value > 0)) throw new Error('Informe o valor da despesa.');
-    await mutate(x.id, d => {
-      const e = normExpense({ id: old?.id, title: f.get('title') || 'Despesa', value, date: f.get('date'), payer: f.get('payer') });
-      if (!old) { d.expenses.push(e); return; }
-      const i = d.expenses.findIndex(q => q.id === old.id);
-      if (i < 0) throw new Error('Despesa não encontrada. Recarregue a página.');
-      d.expenses[i] = e;
-    });
-    return old ? 'Despesa atualizada.' : 'Despesa registrada.';
-  }, { extra: old ? `<button type="button" class="btn danger" data-act="deleteExpenseModal" ${data({ id })}>Excluir</button>` : '', after: render });
-}
-
 function memoryModal() {
   const x = trip();
   const body = field('Título / lugar', 'title', '', 'text', 'required maxlength="150"') + area(optional('O que você quer lembrar?'), 'note') +
@@ -491,7 +722,9 @@ function memoryModal() {
 
 function importModal(parsed) {
   const list = parsed.trips.slice(0, 8).map(t => `<li>${esc(t.title)} · ${esc(fmtRange(t.start, t.end))}</li>`).join('') + (parsed.trips.length > 8 ? `<li>e mais ${parsed.trips.length - 8}…</li>` : '');
-  const body = `<p class="small">Arquivo com ${plural(parsed.trips.length, 'viagem', 'viagens')} e ${plural(parsed.photos.length, 'foto', 'fotos')}:</p><ul class="small muted" style="margin:0;padding-left:18px">${list}</ul>` +
+  const iss = parsed.issues || {};
+  const body = `<p class="small">Arquivo com ${plural(parsed.trips.length, 'viagem', 'viagens')}, ${plural(parsed.photos.length, 'foto', 'fotos')}${parsed.library?.places.length ? ` e ${plural(parsed.library.places.length, 'lugar salvo', 'lugares salvos')}` : ''}:</p><ul class="small muted" style="margin:0;padding-left:18px">${list}</ul>` +
+    (iss.total ? `<div class="note warn" id="importissues">${plural(iss.total, 'valor financeiro inválido', 'valores financeiros inválidos')} no arquivo. ${iss.total === 1 ? 'Ele será preservado' : 'Eles serão preservados'} para revisão (não ${iss.total === 1 ? 'vira' : 'viram'} zero) e ${iss.total === 1 ? 'aparece marcado' : 'aparecem marcados'} em Finanças.</div>` : '') +
     (S.trips.length ? `<label class="choice"><input type="radio" name="mode" value="merge" checked><span><b>Mesclar (recomendado)</b><br><span class="small muted">Adiciona o que é novo. Nada existente é apagado; versões diferentes entram como cópia.</span></span></label><label class="choice"><input type="radio" name="mode" value="replace"><span><b>Substituir tudo</b><br><span class="small muted">Apaga as ${plural(S.trips.length, 'viagem atual', 'viagens atuais')} e usa somente o backup.</span></span></label>` : '');
   modal('Importar backup', body, async f => {
     const mode = f.get('mode') === 'replace' ? 'replace' : 'merge';
@@ -502,7 +735,7 @@ function importModal(parsed) {
     if (mode === 'replace') { photoUrls.forEach(u => URL.revokeObjectURL(u)); photoUrls.clear(); S.activeId = byId(parsed.activeId) ? parsed.activeId : null; saveActive(); }
     S.day = ''; S.view = 'home';
     return mode === 'replace' ? `Backup restaurado: ${plural(r.added, 'viagem', 'viagens')}.` :
-      `Importado: ${plural(r.added, 'viagem nova', 'viagens novas')}` + (r.copies ? `, ${plural(r.copies, 'cópia', 'cópias')}` : '') + (r.skipped ? `, ${plural(r.skipped, 'já existente ignorada', 'já existentes ignoradas')}` : '') + '.';
+      `Importado: ${plural(r.added, 'viagem nova', 'viagens novas')}` + (r.copies ? `, ${plural(r.copies, 'cópia', 'cópias')}` : '') + (r.skipped ? `, ${plural(r.skipped, 'já existente ignorada', 'já existentes ignoradas')}` : '') + (r.saved ? `, ${plural(r.saved, 'lugar salvo', 'lugares salvos')}` : '') + '.';
   }, { after: render, submitLabel: 'Importar' });
 }
 
@@ -593,7 +826,7 @@ async function locate() {
 async function checkHash() {
   const raw = hashPayload(location.hash);
   if (raw === null) return;
-  history.replaceState(null, '', location.pathname + location.search);
+  history.replaceState(viewState(), '', location.pathname + location.search);
   await openConnect(await decodePayload(raw));
 }
 /**
@@ -636,7 +869,7 @@ function renderCxItems(initial = false) {
   const f = $('modalform');
   if (!f || f.dataset.kind !== 'cxpreview' || !S.cx) return;
   const { parsed, seen } = S.cx, targetId = f.elements.target.value;
-  const t = targetId === 'new' ? normTrip({ title: parsed.trip.title || 'Sugestões do ChatGPT', start: parsed.trip.start || null, end: parsed.trip.end || null }) : byId(targetId) || null;
+  const t = targetId === 'new' ? norm({ title: parsed.trip.title || 'Sugestões do ChatGPT', start: parsed.trip.start || null, end: parsed.trip.end || null }) : byId(targetId) || null;
   const prev = initial ? null : new Map([...f.querySelectorAll('input[name=pick],input[name=resched]')].map(c => [c.value, c.checked]));
   const days = t ? dates(t.start, t.end) : [];
   const existing = t ? [...t.places, ...allItems(t)] : [], fromPackage = [];
@@ -669,7 +902,7 @@ async function submitConnect(f) {
   const choices = { items: Object.fromEntries(picks.map(k => [k, f.get('dest_' + k) || 'explore'])), reschedules: resched };
   let r, tripId;
   if (target === 'new') {
-    const t = normTrip({ title: parsed.trip.title || 'Sugestões do ChatGPT', city: parsed.trip.city, start: parsed.trip.start || null, end: parsed.trip.end || null });
+    const t = norm({ title: parsed.trip.title || 'Sugestões do ChatGPT', city: parsed.trip.city, start: parsed.trip.start || null, end: parsed.trip.end || null });
     r = applyConnect(t, parsed, choices);
     await createTrip(t);
     tripId = t.id;
@@ -714,10 +947,12 @@ async function deleteItem(listKey, id, msg) {
     onExpire: photos.length ? () => { store.deletePhotos(photos).catch(() => {}); dropPhotoUrls(photos); } : null,
   });
 }
-async function toggleDone(id) {
-  const x = trip(), key = currentKey();
-  await mutate(x.id, d => { const e = getList(d, key).find(q => q.id === id); if (e) e.status = e.status === 'done' ? 'planned' : 'done'; });
+async function toggleDone(id, day = '', tripId = '') {
+  const x = (tripId && byId(tripId)) || trip(), key = day || currentKey();
+  let now = '';
+  await mutate(x.id, d => { const e = getList(d, key).find(q => q.id === id); if (e) { e.status = e.status === 'done' ? 'planned' : 'done'; now = e.status; } });
   render();
+  if (day && now) toast(now === 'done' ? 'Atividade concluída.' : 'Atividade reaberta.');
 }
 async function moveEvent(id, delta) {
   const x = trip(), key = currentKey();
@@ -764,6 +999,38 @@ async function deleteTrip(id) {
   render();
   toast('Viagem excluída.');
 }
+/** Nomes padrão dos viajantes (guardados no aparelho). Não altera viagens já cadastradas. */
+async function saveDefaultNames(form) {
+  const f = new FormData(form);
+  const names = [f.get('n0'), f.get('n1')].map(v => String(v || '').trim().slice(0, 40));
+  if (names.some(n => !n)) throw new Error('Informe os dois nomes.');
+  await store.setMeta('travelerNames', names);
+  S.travelerNames = names;
+  toast('Nomes padrão salvos. Valem para as próximas viagens.');
+}
+function download(payload, name) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+async function exportPre() {
+  const r = await buildPreMigrationBackup();
+  if (!r) throw new Error('Não há cópia anterior à atualização neste aparelho.');
+  download(r.backup, backupFileName('-anterior-v2'));
+  toast(`Cópia exportada: ${plural(r.trips, 'viagem', 'viagens')}` + (r.missingPhotos ? ` (${plural(r.missingPhotos, 'foto já não existia', 'fotos já não existiam')}).` : ', com todas as fotos.'));
+}
+async function exportLegacy() {
+  const { backup, losses } = await buildLegacyBackup();
+  const lost = [[losses.plannedExpenses, 'previsão não paga', 'previsões não pagas'], [losses.splits, 'divisão', 'divisões'], [losses.transfers, 'acerto', 'acertos'], [losses.categories, 'categoria', 'categorias'], [losses.receipts, 'comprovante', 'comprovantes']].filter(l => l[0]).map(l => plural(...l));
+  if (!confirm('Este formato é parcial e não restaura os recursos financeiros novos.' + (lost.length ? ' Ficarão de fora: ' + lost.join(', ') + '.' : '') + ' Exportar mesmo assim?')) return;
+  download(backup, backupFileName('-formato-v04-parcial'));
+  toast('Exportado no formato da versão anterior (parcial).');
+}
 async function exportBackup() {
   const payload = await buildBackup(S.activeId);
   const url = URL.createObjectURL(new Blob([JSON.stringify(payload)], { type: 'application/json' }));
@@ -790,17 +1057,31 @@ const ACTIONS = {
   addEvent: () => eventModal(),
   editEvent: d => eventModal(d.id),
   deleteEvent: d => { $('modal').close(); return deleteItem(currentKey(), d.id, 'Atividade excluída.'); },
-  toggleDone: d => toggleDone(d.id),
-  move: d => moveEvent(d.id, Number(d.d)),
+  toggleDone: d => toggleDone(d.id, d.d || '', d.trip || ''),
+  move: async d => { await moveEvent(d.id, Number(d.d)); if ($('modal').open && $('modalform')?.dataset.kind === 'event') eventDetail(d.id); },
+  eventDetail: d => eventDetail(d.id),
+  reorder: () => { S.reorder = !S.reorder; render(); },
+  back: () => go(S.view === 'settings' ? 'archive' : 'trips'),
+  tripMenu: () => tripMenu(),
+  quickExpense: d => { if (byId(d.id)) { S.activeId = d.id; saveActive(); } FUI.actions.newExpense(); },
+  reviewFinance: d => { if (byId(d.id)) openTrip(d.id, 'expenses'); S.fin.tab = 'review'; render(); },
   addToItinerary: d => addToItinerary(d.id),
   newPlace: () => placeModal(),
   editPlace: d => placeModal(d.id),
   deletePlace: d => { $('modal').close(); return deleteItem('places', d.id, 'Sugestão excluída.'); },
   importSuggestions: () => suggestModal(),
-  newExpense: () => expenseModal(),
-  deleteExpense: d => deleteItem('expenses', d.id, 'Despesa excluída.'),
-  editExpense: d => expenseModal(d.id),
-  deleteExpenseModal: d => { $('modal').close(); return deleteItem('expenses', d.id, 'Despesa excluída.'); },
+  ...FUI.actions,
+  ...ARC.actions,
+  ...EXP.actions,
+  travelNear: () => EXP.openNear(),
+  openTravel: d => { if (d.id && byId(d.id) && d.id !== S.activeId) { S.activeId = d.id; saveActive(); } S.travelDay = ''; S.travelTrip = S.activeId; go('travel', { force: true }); },
+  travelExit: () => go('overview'),
+  travelDay: d => { S.travelDay = d.d; S.travelTrip = trip()?.id || ''; render(); },
+  travelKeep: d => { S.keptLate.add(d.id); render(); toast('Mantida como pendente.'); },
+  travelResched: d => { S.day = d.d; eventModal(d.id); },
+  travelOpen: d => { S.day = d.d || ''; go(d.v); },
+  travelMemory: d => { if (d.d && d.d !== 'none') S.day = d.d; memoryModal(); },
+  travelAdd: d => { S.day = d.d || ''; eventModal(); },
   connect: () => connectModal(),
   connectShare: () => shareConnect(),
   locate: () => locate(),
@@ -808,14 +1089,17 @@ const ACTIONS = {
   deleteMemory: d => deleteItem('memories', d.id, 'Memória excluída.'),
   finishTrip: () => finishTrip(),
   export: () => exportBackup(),
+  exportPre: () => exportPre(),
+  exportLegacy: () => exportLegacy(),
   import: () => $('importfile').click(),
   closeModal: () => { if ($('modalform')?.dataset.kind === 'cxpreview') clearPending(); $('modal').close(); },
   cxCopy: async () => {
     try { await navigator.clipboard.writeText(JSON.stringify(S.cx.raw)); } catch { throw new Error('Não consegui copiar. Volte ao ChatGPT e copie a resposta de lá.'); }
     toast('Copiado. No app instalado, abra Explorar → Colar resposta.');
   },
-  applyUpdate: () => {
+  applyUpdate: async () => {
     if ($('modal').open) throw new Error('Conclua ou feche o formulário aberto antes de atualizar.');
+    await historySettled();
     if (applyUpdate()) toast('Atualizando o ATLAS…');
   },
   dismissUpdate: () => { S.updateDismissed = true; netUI(); },
@@ -823,7 +1107,7 @@ const ACTIONS = {
   installHelp: () => installHelp(),
   installDismiss: () => { S.installDismissed = true; store.setMeta('installDismissed', true).catch(() => {}); render(); },
 };
-const NEEDS_TRIP = new Set(['addEvent', 'editEvent', 'deleteEvent', 'toggleDone', 'move', 'addToItinerary', 'newPlace', 'editPlace', 'deletePlace', 'newExpense', 'deleteExpense', 'editExpense', 'deleteExpenseModal', 'locate', 'newMemory', 'deleteMemory', 'finishTrip']);
+const NEEDS_TRIP = new Set(['travelExit', 'travelDay', 'travelKeep', 'travelResched', 'travelOpen', 'travelMemory', 'travelAdd', 'viewReceipt', 'removeReceipt', 'archiveInvalidTransfer', 'restoreArchivedTransfer', 'expenseOnDay', 'finTab', 'finStatus', 'finClear', 'planExpense', 'expenseDetail', 'markPaidSheet', 'editBudget', 'keepBudgetUndefined', 'dropInvalidTransfer', 'newTransfer', 'editTransfer', 'deleteTransfer', 'exportCSV', 'expFromActivity', 'quickExpense', 'eventDetail', 'reorder', 'tripMenu', 'addEvent', 'editEvent', 'deleteEvent', 'toggleDone', 'move', 'addToItinerary', 'newPlace', 'editPlace', 'deletePlace', 'newExpense', 'deleteExpense', 'editExpense', 'deleteExpenseModal', 'locate', 'newMemory', 'deleteMemory', 'finishTrip']);
 
 function bindEvents() {
   document.addEventListener('click', e => {
@@ -841,10 +1125,12 @@ function bindEvents() {
     if (NEEDS_TRIP.has(act) && !trip()) return;
     guard(() => fn({ ...el.dataset }));
   });
-  document.addEventListener('input', e => { if (e.target.dataset?.on === 'search') { S.search = e.target.value; renderPlaces(); } });
+  document.addEventListener('input', e => { if (FUI.onField(e) || ARC.onField(e) || EXP.onField(e)) return; if (e.target.dataset?.on === 'search') { S.search = e.target.value; renderPlaces(); } });
   document.addEventListener('change', e => {
+    if (FUI.onField(e) || ARC.onField(e) || EXP.onField(e)) return;
     const on = e.target.dataset?.on;
     if (on === 'filter') { S.filter = e.target.value; renderPlaces(); }
+    else if (on === 'exploretrip' && byId(e.target.value)) { S.activeId = e.target.value; S.search = ''; S.filter = 'all'; saveActive(); render(); }
     else if (on === 'showplaces') { S.showPlaces = e.target.checked; render(); }
     else if (on === 'cxall') document.querySelectorAll('#modalform input[name=pick]:not(:disabled)').forEach(c => { c.checked = e.target.checked; });
     else if (on === 'cxtarget') renderCxItems();
@@ -853,7 +1139,31 @@ function bindEvents() {
   });
   document.addEventListener('input', e => { if (e.target.closest?.('form[data-kind=connect]')) refreshConnect(); });
   window.addEventListener('hashchange', () => guard(checkHash));
-  $('modal').addEventListener('close', () => { if (S.stale) render(); });
+  $('modal').addEventListener('close', () => { onModalClosed(); if (S.stale) render(); });
+  window.addEventListener('popstate', onPopState);
+  // Modo viagem: atualiza a cada minuto (atrasos e mudança de dia), só com a tela visível e sem painel aberto.
+  let lastMinute = '';
+  setInterval(() => {
+    const stamp = todayISO() + new Date().getHours() + ':' + new Date().getMinutes();
+    if (stamp === lastMinute) return;
+    lastMinute = stamp;
+    if (S.view === 'travel' && document.visibilityState === 'visible' && !$('modal').open) render();
+  }, 15000);
+  window.addEventListener('scroll', () => $('appbar').classList.toggle('scrolled', window.scrollY > 4), { passive: true });
+  document.addEventListener('error', e => EXP.onImgError(e), true);
+  document.addEventListener('submit', e => {
+    if (EXP.onSubmit(e)) return;
+    if (e.target.dataset?.form !== 'names') return;
+    e.preventDefault();
+    guard(() => saveDefaultNames(e.target));
+  });
+  document.addEventListener('input', e => {
+    if (e.target.dataset?.on !== 'peoplecount') return;
+    const box = $('travelernames');
+    if (!box) return;
+    const typed = [...box.querySelectorAll('input[name=tname]')].map(i => i.value);
+    box.innerHTML = travelerNameFields(typed, e.target.value);
+  });
   $('modal').addEventListener('cancel', () => { if ($('modalform')?.dataset.kind === 'cxpreview') clearPending(); });
   $('importfile').addEventListener('change', e => guard(async () => {
     const file = e.target.files[0];
@@ -868,7 +1178,7 @@ function bindEvents() {
   store.onRemote(msg => guard(async () => {
     if (msg?.type === 'trip' && typeof msg.id === 'string') {
       const t = await store.getTrip(msg.id);
-      if (t) { const n = normTrip(t), i = S.trips.findIndex(x => x.id === n.id); if (i >= 0) S.trips[i] = n; else S.trips.push(n); }
+      if (t) { const n = norm(t), i = S.trips.findIndex(x => x.id === n.id); if (i >= 0) S.trips[i] = n; else S.trips.push(n); }
       else S.trips = S.trips.filter(x => x.id !== msg.id);
     } else if (msg?.type === 'all') await reloadAll();
     else return;
@@ -880,10 +1190,15 @@ function bindEvents() {
 async function init() {
   bindEvents();
   initPWA(() => { netUI(); if (!$('modal').open && (S.view === 'home' || S.view === 'map')) render(); });
+  store.onBlocked(e => toast(e.message, { error: true }));
+  installModalHistory();
+  setModalHooks({ onOpen: onModalOpened });
+  try { history.replaceState(viewState(), ''); } catch { /* sem histórico */ }
   try {
     await store.open();
   } catch (e) {
-    $('app').innerHTML = `<div class="panel fatal"><h2>Não foi possível abrir seus dados.</h2><p class="muted small" style="margin-top:8px">${esc(e.message)}</p></div>`;
+    S.fatal = true;
+    $('app').innerHTML = `<div class="panel fatal"><h1>Não foi possível abrir seus dados.</h1><p class="muted small" style="margin-top:8px">${esc(e.message)}</p></div>`;
     document.documentElement.dataset.ready = '1';
     return;
   }
@@ -897,11 +1212,16 @@ async function init() {
     msg = 'Não foi possível migrar os dados antigos. Use “Importar” com um backup.';
     msgError = true;
   }
+  const names = await store.getMeta('travelerNames').catch(() => null);
+  if (Array.isArray(names) && names.length) S.travelerNames = names;
+  S.snapshot = !!(await store.getSnapshot().catch(() => null));
+  S.dataIssues = (await store.getMeta('migratedSchema3').catch(() => null))?.issues || null;
   await reloadAll();
   S.activeId = (await store.getMeta('activeTripId').catch(() => null)) || null;
   const b = await store.getMeta('backup').catch(() => null);
   if (b && typeof b === 'object') S.meta = { lastBackupAt: typeof b.lastBackupAt === 'string' ? b.lastBackupAt : null, changes: Number(b.changes) || 0 };
   S.installDismissed = (await store.getMeta('installDismissed').catch(() => false)) === true;
+  S.library = normLibrary(await store.getMeta('library').catch(() => null));
   render();
   if (msg) toast(msg, { error: msgError });
   netUI();

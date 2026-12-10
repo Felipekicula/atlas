@@ -2,17 +2,22 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#173e35">
 <meta name="referrer" content="no-referrer">
 <!-- Endereço público do app para os links do ATLAS Connect (ex.: https://usuario.github.io/atlas/). Vazio = endereço atual. -->
 <meta name="atlas-public-url" content="https://felipekicula.github.io/atlas/">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https://*.tile.openstreetmap.org https://tile.openstreetmap.org; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<!-- Banco de dados local (IndexedDB). Vazio = "atlas" (produção). Homologação: "atlas-homolog" (gravado só na distribuição de homologação). -->
+<meta name="atlas-db" content="">
+<!-- Ambiente (obrigatório): "production" ou "homolog". Homologação exige atlas-db "atlas-<nome>". Ausente/inválido: nenhum banco é aberto. -->
+<meta name="atlas-env" content="production">
+<meta name="atlas-version" content="0.5.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https://tile.openstreetmap.org https://upload.wikimedia.org https://thumb.wikimedia.org; connect-src 'self' https://pt.wikipedia.org https://api.gdeltproject.org; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>ATLAS — Seu mundo, suas histórias</title>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
-<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/atlas-favicon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/atlas-192.png">
+<link rel="apple-touch-icon" href="icons/atlas-apple-180.png">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="ATLAS">
@@ -22,20 +27,19 @@
 </head>
 <body>
 <div class="layout">
-  <aside>
-    <div class="brand"><span class="brandmark"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/></svg></span><div><b>ATLAS</b><small>PLAN. EXPLORE. REMEMBER.</small></div></div>
-    <nav id="desktopnav"></nav>
-    <div class="sidebottom"><div class="eyebrow">Seu acervo pessoal</div><p id="backupside">Guarde suas viagens com uma cópia de segurança.</p><button type="button" class="btn sm" data-act="export">Exportar dados ↗</button> <button type="button" class="btn sm" data-act="import">Importar</button></div>
+  <aside aria-label="Navegação lateral">
+    <div class="brand"><span class="brandmark"><img src="icons/atlas-192.png" alt="" width="40" height="40"></span><span>ATLAS</span></div>
+    <nav id="desktopnav" aria-label="Navegação principal"></nav>
   </aside>
-  <main class="main">
-    <div class="top"><div class="crumb"><span>ATLAS</span><span> / </span><span id="crumb">Minhas viagens</span></div><div class="topright"><span class="pill provisional hidden" id="netstatus" role="status">Sem conexão</span><button type="button" class="btn sm" data-act="newTrip">＋ Nova viagem</button><div class="avatar" title="Acervo pessoal">A</div></div></div>
+  <div class="main">
+    <header class="appbar" id="appbar"></header>
     <div class="updatebar hidden" id="updatebar" role="status"><span>Nova versão do ATLAS disponível.</span><button type="button" class="toastbtn" data-act="applyUpdate">Atualizar</button><button type="button" class="toastbtn" data-act="dismissUpdate">Depois</button></div>
-    <div id="app"><p class="muted small">Carregando…</p></div>
-    <div class="foot">ATLAS · v0.4 · Dados neste navegador · Sem conta ou assinatura</div>
-  </main>
+    <main id="app" tabindex="-1"><p class="muted small">Carregando…</p></main>
+  </div>
 </div>
-<nav class="mobile-nav" id="mobilenav"></nav>
-<dialog id="modal"></dialog>
+<span class="pill offline hidden" id="netstatus" role="status">Sem conexão</span>
+<nav class="bottomnav" id="mobilenav" aria-label="Navegação principal"></nav>
+<dialog id="modal" aria-labelledby="modaltitle"></dialog>
 <input type="file" id="importfile" accept="application/json,.json" hidden>
 <div class="toast" id="toast" role="status"></div>
 <script src="vendor/leaflet/leaflet.js" defer></script>

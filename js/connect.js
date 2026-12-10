@@ -1,7 +1,9 @@
 // ATLAS Connect v1 — protocolo de troca com o ChatGPT. Módulo puro (sem DOM), testável no Node.
 // Contrato: docs/ATLAS_CONNECT.md · Guia prático: docs/ATLAS_CONNECT_GUIA.md
-import { clampStr, isValidDate, TIME_RE, normText, num, uid, dates, fmtRange, dayName, fmt, money, insertByTime } from './util.js';
+import { clampStr, isValidDate, TIME_RE, normText, num, uid, dates, fmtRange, dayName, fmt, insertByTime } from './util.js';
 import { normItem, CATEGORIES, allItems } from './model.js';
+import { summarize } from './finance.js';
+import { formatCents } from './money.js';
 
 export const CONNECT = Object.freeze({
   schema: 'atlas.connect', v: 1,
@@ -290,9 +292,9 @@ export function buildContext(trip, trips, o = {}) {
     out.push(line('Datas', trip.start ? `${fmtRange(trip.start, trip.end)} (${trip.start} a ${trip.end}, ${ds.length} dia${ds.length > 1 ? 's' : ''})` : 'a definir'));
     out.push(line('Viajantes', String(trip.people)));
     if (o.day && o.day !== 'all' && ds.includes(o.day)) out.push(line('Dia selecionado', `${dayName(o.day)}, ${fmt(o.day)} (${o.day})`));
-    if (inc.budget && trip.budget) {
-      const spent = trip.expenses.reduce((s, e) => s + e.value, 0);
-      out.push(line('Orçamento', `${money(trip.budget)} no total; gasto registrado até agora: ${money(spent)}`));
+    if (inc.budget && trip.finance?.budgetCents) {
+      const f = summarize(trip);
+      out.push(line('Orçamento', `${formatCents(f.budget)} no total (grupo); gasto registrado até agora: ${formatCents(f.paid)}` + (f.planned ? `; previsto a pagar: ${formatCents(f.planned)}` : '')));
     }
     if (inc.itinerary) {
       const rows = [];

@@ -3,7 +3,7 @@ import { esc } from './util.js';
 
 export const $ = id => document.getElementById(id);
 
-const icons = {chat:'<path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/>',locate:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/><circle cx="12" cy="12" r="7"/>',compass:'<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/>',home:'<path d="m3 10 9-7 9 7v10H3zM9 20v-7h6v7"/>',calendar:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18"/>',map:'<path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15M15 6v15"/>',wallet:'<rect x="3" y="5" width="18" height="15" rx="3"/><path d="M16 11h5v5h-5a2.5 2.5 0 0 1 0-5Z"/>',book:'<path d="M4 4h13a3 3 0 0 1 3 3v14H7a3 3 0 0 1-3-3V4Zm0 14a3 3 0 0 1 3-3h13M8 8h8"/>',pin:'<path d="M20 10c0 6-8 11-8 11S4 16 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',arrow:'<path d="M5 12h14m-6-6 6 6-6 6"/>',plus:'<path d="M12 5v14M5 12h14"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',users:'<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 5a3 3 0 0 1 0 6m1 3a5 5 0 0 1 4 5"/>',landmark:'<path d="m3 8 9-5 9 5H3Zm2 3v7m5-7v7m4-7v7m5-7v7M3 21h18"/>',tree:'<path d="m12 3 7 9h-4l5 6H4l5-6H5l7-9Zm0 15v3"/>',music:'<path d="M9 18V5l12-2v13M9 18a3 3 0 1 1-3-3h3m12 1a3 3 0 1 1-3-3h3"/>',food:'<path d="M5 3v8m4-8v8M3 7h8m-4 4v10m13-18v18m0-18c-5 3-5 8 0 8"/>',bus:'<rect x="4" y="3" width="16" height="16" rx="3"/><path d="M4 11h16M7 19v2m10-2v2M7 15h1m8 0h1"/>',bed:'<path d="M3 5v16m18-8v8M3 17h18M3 9h6a3 3 0 0 1 3 3v5m0-5h6a3 3 0 0 1 3 3v2"/>',check:'<path d="m5 12 4 4L19 6"/>',edit:'<path d="m4 16 12-12 4 4L8 20H4zM13 7l4 4"/>',trash:'<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>',camera:'<path d="M3 7h5l2-3h4l2 3h5v13H3z"/><circle cx="12" cy="13" r="4"/>',x:'<path d="m6 6 12 12M18 6 6 18"/>',route:'<circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 5h9a4 4 0 0 1 0 8H8a3 3 0 0 0 0 6h9"/>',up:'<path d="m6 15 6-6 6 6"/>',down:'<path d="m6 9 6 6 6-6"/>'};
+const icons = {chat:'<path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/>',locate:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/><circle cx="12" cy="12" r="7"/>',compass:'<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/>',home:'<path d="m3 10 9-7 9 7v10H3zM9 20v-7h6v7"/>',calendar:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18"/>',map:'<path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15M15 6v15"/>',wallet:'<rect x="3" y="5" width="18" height="15" rx="3"/><path d="M16 11h5v5h-5a2.5 2.5 0 0 1 0-5Z"/>',book:'<path d="M4 4h13a3 3 0 0 1 3 3v14H7a3 3 0 0 1-3-3V4Zm0 14a3 3 0 0 1 3-3h13M8 8h8"/>',pin:'<path d="M20 10c0 6-8 11-8 11S4 16 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',arrow:'<path d="M5 12h14m-6-6 6 6-6 6"/>',plus:'<path d="M12 5v14M5 12h14"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',users:'<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 5a3 3 0 0 1 0 6m1 3a5 5 0 0 1 4 5"/>',landmark:'<path d="m3 8 9-5 9 5H3Zm2 3v7m5-7v7m4-7v7m5-7v7M3 21h18"/>',tree:'<path d="m12 3 7 9h-4l5 6H4l5-6H5l7-9Zm0 15v3"/>',music:'<path d="M9 18V5l12-2v13M9 18a3 3 0 1 1-3-3h3m12 1a3 3 0 1 1-3-3h3"/>',food:'<path d="M5 3v8m4-8v8M3 7h8m-4 4v10m13-18v18m0-18c-5 3-5 8 0 8"/>',bus:'<rect x="4" y="3" width="16" height="16" rx="3"/><path d="M4 11h16M7 19v2m10-2v2M7 15h1m8 0h1"/>',bed:'<path d="M3 5v16m18-8v8M3 17h18M3 9h6a3 3 0 0 1 3 3v5m0-5h6a3 3 0 0 1 3 3v2"/>',check:'<path d="m5 12 4 4L19 6"/>',edit:'<path d="m4 16 12-12 4 4L8 20H4zM13 7l4 4"/>',trash:'<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>',camera:'<path d="M3 7h5l2-3h4l2 3h5v13H3z"/><circle cx="12" cy="13" r="4"/>',x:'<path d="m6 6 12 12M18 6 6 18"/>',route:'<circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 5h9a4 4 0 0 1 0 8H8a3 3 0 0 0 0 6h9"/>',up:'<path d="m6 15 6-6 6 6"/>',down:'<path d="m6 9 6 6 6-6"/>',case:'<rect x="3" y="7" width="18" height="14" rx="3"/><path d="M8 7V4h8v3M8 11v6m8-6v6"/>',archive:'<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>',info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',chev:'<path d="m9 6 6 6-6 6"/>',back:'<path d="m15 6-6 6 6 6"/>',more:'<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>',gear:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>',nav:'<path d="m3 11 18-8-8 18-3-8z"/>',sort:'<path d="M8 4v16m0 0-4-4m4 4 4-4M16 20V4m0 0-4 4m4-4 4 4"/>',download:'<path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/>',upload:'<path d="M12 20V9m0 0-4 4m4-4 4 4M5 4h14"/>',search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',heart:'<path d="M20.8 8.6c0 4.7-8.8 10.4-8.8 10.4S3.2 13.3 3.2 8.6A4.6 4.6 0 0 1 12 6.4a4.6 4.6 0 0 1 8.8 2.2Z"/>',bag:'<path d="M5 8h14l-1 12H6z"/><path d="M9 8a3 3 0 0 1 6 0"/>',mountain:'<path d="m3 20 6-11 4 7 2-3 6 7z"/>',news:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h6M7 12h10M7 15h10"/>',share:'<circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="m8.2 10.8 7.6-3.6m-7.6 6 7.6 3.6"/>',refresh:'<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',external:'<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v6H4V6h6"/>'};
 
 export const ico = n => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${icons[n] || icons.pin}</svg>`;
 
@@ -44,14 +44,17 @@ export function toast(msg, { undo = null, action = null, onExpire = null, error 
   toastTimer = setTimeout(() => hideToast(true), action ? 9000 : error ? 6000 : 3200);
 }
 
-// ---------- Modal ----------
+// ---------- Modal (painel inferior no celular, janela central no desktop) ----------
+const hooks = { onOpen: null };
+/** O app registra aqui o que fazer ao abrir um painel (ex.: entrada no histórico para o botão Voltar). */
+export const setModalHooks = h => Object.assign(hooks, h);
 /**
  * Abre o modal. `submit(formData, form)` pode ser assíncrona e retornar a mensagem de sucesso.
  * A mensagem de sucesso só aparece depois que a gravação foi confirmada.
  */
 export function modal(title, body, submit, { extra = '', after = null, submitLabel = 'Salvar', cancelLabel = 'Cancelar', keepOpen = false, kind = '' } = {}) {
   const m = $('modal');
-  m.innerHTML = `<div class="modalhead"><h2>${title}</h2><button type="button" class="iconbtn" aria-label="Fechar" data-act="closeModal">${ico('x')}</button></div><form id="modalform" class="formgrid" novalidate data-kind="${esc(kind)}">${body}<div class="modalfoot">${extra}<button type="button" class="btn" data-act="closeModal">${esc(cancelLabel)}</button><button type="submit" class="btn primary">${esc(submitLabel)}</button></div></form>`;
+  m.innerHTML = `<div class="modalhead"><h2 id="modaltitle">${title}</h2><button type="button" class="iconbtn" aria-label="Fechar" data-act="closeModal">${ico('x')}</button></div><form id="modalform" class="formgrid" novalidate data-kind="${esc(kind)}">${body}<div class="modalfoot">${extra}${cancelLabel ? `<button type="button" class="btn" data-act="closeModal">${esc(cancelLabel)}</button>` : ''}${submitLabel ? `<button type="submit" class="btn primary">${esc(submitLabel)}</button>` : ''}</div></form>`;
   const form = $('modalform');
   let busy = false;
   form.onsubmit = async e => {
@@ -60,7 +63,7 @@ export function modal(title, body, submit, { extra = '', after = null, submitLab
     if (!form.reportValidity()) return;
     busy = true;
     const sb = form.querySelector('[type=submit]');
-    sb.disabled = true;
+    if (sb) sb.disabled = true;
     try {
       const msg = await submit(new FormData(form), form);
       if (!keepOpen) { m.close(); after?.(); }
@@ -69,15 +72,21 @@ export function modal(title, body, submit, { extra = '', after = null, submitLab
       toast(err?.message || 'Não foi possível salvar. Nada foi alterado.', { error: true });
     } finally {
       busy = false;
-      sb.disabled = false;
+      if (sb) sb.disabled = false;
     }
   };
-  m.showModal();
-  form.querySelector('input:not([type=hidden]):not([type=checkbox]):not([type=radio]),textarea:not([readonly]),select')?.focus();
+  if (!m.open) { m.showModal(); hooks.onOpen?.(); }
+  m.scrollTop = 0;
+  // Foco no primeiro campo (abre o teclado certo pelo inputmode); painéis sem campos focam o título.
+  const first = form.querySelector('input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=file]),textarea:not([readonly]),select');
+  if (first && !first.closest('details:not([open])')) first.focus(); else { const h = $('modaltitle'); h.tabIndex = -1; h.focus(); }
 }
 
 export const field = (l, n, v = '', type = 'text', more = '') =>
   `<label>${l}<input type="${type}" name="${n}" value="${esc(v ?? '')}" ${more}></label>`;
+/** Campo de valor em reais: teclado decimal, formato pt-BR. */
+export const moneyField = (l, n, v = '', more = '') =>
+  `<label class="amount">${l}<input type="text" name="${n}" value="${esc(v ?? '')}" inputmode="decimal" autocomplete="off" enterkeyhint="done" placeholder="0,00" ${more}></label>`;
 export const area = (l, n, v = '') => `<label>${l}<textarea name="${n}">${esc(v ?? '')}</textarea></label>`;
 export const select = (l, n, options, s) =>
   `<label>${l}<select name="${n}">${options.map(([v, k]) => `<option value="${esc(v)}" ${String(v) === String(s) ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></label>`;

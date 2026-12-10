@@ -4,7 +4,7 @@
 // - Requisições de outros domínios (tiles do OpenStreetMap, Google Maps, ChatGPT) não são interceptadas.
 // - A nova versão fica "esperando" até o usuário tocar em "Atualizar" (sem recarregar formulários abertos).
 // - Ao ativar, remove só os caches antigos do ATLAS deste mesmo escopo (não toca em outros apps nem no IndexedDB).
-const VERSION = '0.4.0';
+const VERSION = '0.5.0+6d277d75ad98';
 const SCOPE = new URL(self.registration.scope).pathname;
 const PREFIX = `atlas-static:${SCOPE}:`;
 const CACHE = PREFIX + VERSION;
@@ -17,10 +17,27 @@ const ASSETS = [
   'js/app.js',
   'js/backup.js',
   'js/connect.js',
+  'js/archive-ui.js',
+  'js/finance-ui.js',
+  'js/finance.js',
+  'js/journey.js',
   'js/maps.js',
   'js/model.js',
+  'js/money.js',
   'js/pwa.js',
   'js/store.js',
+  'js/travel-ui.js',
+  'js/explore-ui.js',
+  'js/library.js',
+  'js/discovery/index.js',
+  'js/discovery/net.js',
+  'js/discovery/cache.js',
+  'js/discovery/normalize.js',
+  'js/discovery/temporal.js',
+  'js/discovery/rank.js',
+  'js/discovery/providers/wikipedia.js',
+  'js/discovery/providers/gdelt.js',
+  'js/discovery/providers/agendas.js',
   'js/ui.js',
   'js/util.js',
   'vendor/leaflet/leaflet.js',
@@ -30,11 +47,11 @@ const ASSETS = [
   'vendor/leaflet/images/marker-icon.png',
   'vendor/leaflet/images/marker-icon-2x.png',
   'vendor/leaflet/images/marker-shadow.png',
-  'icons/icon-192.png',
-  'icons/icon-512.png',
-  'icons/icon-maskable-512.png',
-  'icons/apple-touch-icon.png',
-  'icons/favicon-32.png',
+  'icons/atlas-192.png',
+  'icons/atlas-512.png',
+  'icons/atlas-maskable-512.png',
+  'icons/atlas-apple-180.png',
+  'icons/atlas-favicon-32.png',
 ];
 
 self.addEventListener('install', event => {
@@ -44,6 +61,10 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     for (const key of await caches.keys()) if (key.startsWith(PREFIX) && key !== CACHE) await caches.delete(key);
+    // Mesmo nome de cache entre builds de desenvolvimento: remove entradas que saíram da lista (ex.: ícones antigos).
+    const keep = new Set(ASSETS.map(u => new URL(u, self.registration.scope).href));
+    const cur = await caches.open(CACHE);
+    for (const req of await cur.keys()) if (!keep.has(req.url.split('?')[0])) await cur.delete(req);
     await self.clients.claim();
   })());
 });

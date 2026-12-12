@@ -15,6 +15,8 @@ import { $, ico, btn, data, toast, modal, field, moneyField, area, select, optio
 import { maplink, itemLink, itemQuery, routeStops, routeURL, routeChunks, initMap, initHistoryMap, hasCoordsItem } from './maps.js';
 import { INTENTS, buildPrompt, appBase, hashPayload, decodePayload, parseConnect, readPasted, matchTrip, findDuplicate, findRescheduleTarget, applyConnect } from './connect.js';
 import { buildBackup, backupFileName, applyImport, migrateLegacy, buildPreMigrationBackup, buildLegacyBackup } from './backup.js';
+import { syncUI } from './sync-ui.js';
+import { SYNC_CONFIG } from './sync-config.js';
 import { initPWA, pwa, isStandalone, isIOS, isOnline, promptInstall, applyUpdate, browserKind } from './pwa.js';
 
 const S = { disc: defaultDiscState(), library: normLibrary(null), arch: defaultArchState(), keptLate: new Set(), travelDay: '', travelTrip: '', fin: defaultFinState(), travelerNames: DEFAULT_TRAVELER_NAMES, snapshot: false, dataIssues: null, reorder: false, trips: [], activeId: null, view: 'home', day: '', filter: 'all', search: '', leaf: null, stale: false, meta: { lastBackupAt: null, changes: 0 }, persistAsked: false, showPlaces: true, myLoc: null, connectLoc: null, updateDismissed: false };
@@ -81,6 +83,7 @@ async function createTrip(t) {
 }
 function afterChange(id) {
   store.notify({ type: 'trip', id });
+  SY.changed(id); // 0.7.0: viagem compartilhada → envia depois de alguns instantes (se houver conta e rede)
   S.meta.changes++;
   store.setMeta('backup', S.meta).catch(() => {});
   if (!S.persistAsked) { S.persistAsked = true; store.requestPersist(); }
@@ -385,7 +388,7 @@ function trips() {
   const next = sortedPlanning().filter(t => !ongoing(t)), past = sortedPast();
   const sec = (title, list, emptyHtml) => `<section class="section"><div class="sectionhead"><h2>${title}</h2>${list.length ? `<span class="pill">${list.length}</span>` : ''}</div>${list.map(tripCard).join('') || emptyHtml}</section>`;
   return page('Viagens', 'Planejadas, em andamento e realizadas.') +
-    `<div class="row wrap">${btn(ico('plus') + ' Nova viagem', 'newTrip', 'primary')}${btn('Registrar viagem anterior', 'newTrip', '', { past: 1 })}</div>` +
+    `<div class="row wrap">${btn(ico('plus') + ' Nova viagem', 'newTrip', 'primary')}${btn('Registrar viagem anterior', 'newTrip', '', { past: 1 })}${SYNC_CONFIG.url ? btn('Entrar com convite', 'syncJoin') : ''}</div>` +
     (going.length ? sec('Em andamento', going, '') : '') +
     sec('Próximas', next, '<p class="muted small">Nenhuma viagem planejada.</p>') +
     sec('Anteriores', past, `<div class="empty"><h3>Nenhuma viagem anterior.</h3><p>Registre viagens que você já fez para guardar as memórias.</p><div class="row">${btn('Registrar viagem anterior', 'newTrip', '', { past: 1 })}</div></div>`);
@@ -456,7 +459,7 @@ function overview(x) {
   const travelCard = td.phase === 'during'
     ? `<button type="button" class="card travelcta" ${data({ act: 'openTravel', id: x.id })}><span class="tile">${ico('nav')}</span><span class="grow"><strong class="cardtitle">Modo viagem</strong><span class="small muted">Dia ${td.index} de ${td.total} — próxima atividade, gastos de hoje e ações rápidas</span></span>${CHEV}</button>`
     : `<div class="row wrap" style="margin-bottom:12px">${btn(ico('nav') + ' Abrir modo viagem', 'openTravel', 'sm ghost', { id: x.id })}</div>`;
-  return tripTop(x) + travelCard +
+  return tripTop(x) + SY.banner(x) + travelCard +
     `<div class="quickgrid">${quick('plus', 'Atividade', 'addEvent')}${quick('wallet', 'Registrar gasto', 'newExpense')}${quick('camera', 'Memória', 'newMemory')}</div>` +
     `<div class="row wrap" style="margin-top:10px">${btn(ico('pin') + ' Importar lugar do Google Maps', 'importPlace', 'sm', { trip: x.id })}</div>` +
     (n ? `<div class="section">${nextCard(x, n)}</div>` : '') +
@@ -539,7 +542,7 @@ function tripMenu() {
   const x = trip();
   if (!x) return;
   const item = (icon, label, act, d = {}, cls = '') => `<button type="button" class="listrow ${cls}" ${data({ act, ...d })}><span class="tile">${ico(icon)}</span><span class="grow"><strong class="cardtitle">${label}</strong></span></button>`;
-  modal(esc(x.title), `<div>${item('edit', 'Editar viagem (datas, viajantes, orçamento)', 'editTrip', { id: x.id })}${item('chat', 'Planejar com ChatGPT', 'connect')}${isPast(x) ? '' : item('check', 'Marcar como realizada', 'finishTrip')}${item('trash', 'Excluir viagem', 'deleteTrip', { id: x.id }, 'neg')}</div>`, async () => false, { submitLabel: '', cancelLabel: 'Fechar', kind: 'menu' });
+  modal(esc(x.title), `<div>${item('edit', 'Editar viagem (datas, viajantes, orçamento)', 'editTrip', { id: x.id })}${SYNC_CONFIG.url ? item('users', 'Compartilhar e sincronizar', 'syncPanel', { id: x.id }) : ''}${item('chat', 'Planejar com ChatGPT', 'connect')}${isPast(x) ? '' : item('check', 'Marcar como realizada', 'finishTrip')}${item('trash', 'Excluir viagem', 'deleteTrip', { id: x.id }, 'neg')}</div>`, async () => false, { submitLabel: '', cancelLabel: 'Fechar', kind: 'menu' });
 }
 
 const FUI = financeUI({ S, trip, mutate, render: (...a) => render(...a), deleteItem: (...a) => deleteItem(...a), tripTop: x => tripTop(x), guard: fn => guard(fn), hydrate: () => hydratePhotos() });
@@ -1047,6 +1050,7 @@ async function deleteTrip(id) {
   if (!x) return;
   if (!confirm(`Excluir “${x.title}” com roteiro, gastos, memórias e fotos? Esta ação não pode ser desfeita. Se quiser, exporte um backup antes.`)) return;
   await store.deleteTrip(id);
+  await SY.forget(id); // a cópia do servidor (se compartilhada) não é apagada daqui
   dropPhotoUrls(tripPhotoIds(x));
   S.trips = S.trips.filter(t => t.id !== id);
   store.notify({ type: 'trip', id });
@@ -1104,7 +1108,9 @@ async function exportBackup() {
   toast('Backup exportado. Guarde o arquivo em local seguro.');
 }
 
+const SY = syncUI({ S, byId, norm, render: () => render(), guard: fn => guard(fn), onJoined: id => { S.activeId = id; saveActive(); openTrip(id, 'overview'); } });
 const ACTIONS = {
+  ...SY.actions,
   go: d => { if (d.v === 'explore') EXP.state().area = 'home'; go(d.v); }, // a aba Explorar sempre abre a tela inicial dela
   openTrip: d => openTrip(d.id, d.v),
   newTrip: d => tripModal(d.past === '1'),
@@ -1284,6 +1290,7 @@ async function init() {
   const b = await store.getMeta('backup').catch(() => null);
   if (b && typeof b === 'object') S.meta = { lastBackupAt: typeof b.lastBackupAt === 'string' ? b.lastBackupAt : null, changes: Number(b.changes) || 0 };
   S.library = normLibrary(await store.getMeta('library').catch(() => null));
+  await SY.load().catch(() => {});
   render();
   if (msg) toast(msg, { error: msgError });
   netUI();
@@ -1292,6 +1299,7 @@ async function init() {
   // 0.6.0: importação de lugar interrompida (ex.: o app foi fechado enquanto o usuário conferia o nome no Google Maps).
   if (!$('modal').open) await guard(() => EXP.resumeImport());
   document.documentElement.dataset.ready = '1';
+  SY.syncAll();
   cleanupOrphans();
   // Fase 3 (0.6.0): o cache descartável da descoberta automática (respostas públicas da Wikipedia/GDELT, nenhum dado do
   // usuário) não é mais usado. Remove só o deste banco; lugares salvos e demais dados não são tocados.

@@ -4,7 +4,7 @@
 // - Requisições de outros domínios (tiles do OpenStreetMap, Google Maps, ChatGPT) não são interceptadas.
 // - A nova versão fica "esperando" até o usuário tocar em "Atualizar" (sem recarregar formulários abertos).
 // - Ao ativar, remove só os caches antigos do ATLAS deste mesmo escopo (não toca em outros apps nem no IndexedDB).
-const VERSION = '0.6.0+8153398d49b3';
+const VERSION = '0.7.0+ac19eb3c26f8';
 const SCOPE = new URL(self.registration.scope).pathname;
 const PREFIX = `atlas-static:${SCOPE}:`;
 const CACHE = PREFIX + VERSION;
@@ -27,6 +27,11 @@ const ASSETS = [
   'js/money.js',
   'js/pwa.js',
   'js/store.js',
+  'js/sync.js',
+  'js/sync-api.js',
+  'js/sync-config.js',
+  'js/sync-merge.js',
+  'js/sync-ui.js',
   'js/travel-ui.js',
   'js/explore-ui.js',
   'js/library.js',
